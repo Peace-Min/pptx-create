@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>fixture: one visible slide at a time, viewport sized</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1020; font-family: "Malgun Gothic", sans-serif; }
+  .deck { background: #0b1020; }
+  .slide { display: none; width: 100vw; height: 100vh; color: #e5e7eb; padding: 8vh 6vw; box-sizing: border-box; }
+  .slide.active { display: flex; flex-direction: column; justify-content: center; }
+  h1 { font-size: 6vh; margin: 0 0 2vh; color: #38bdf8; }
+  p { font-size: 3vh; line-height: 1.5; margin: 0; }
+  .nav { position: fixed; right: 20px; bottom: 20px; color: #fff; background: #ef4444; padding: 8px 14px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<div class="deck">
+  <div class="slide active"><h1>첫 번째 장</h1><p>처음에는 이 장만 보인다.</p></div>
+  <div class="slide"><h1>두 번째 장</h1><p>display:none 으로 숨겨져 있던 장이다.</p></div>
+  <div class="slide"><h1>세 번째 장</h1><p>배경색은 바깥 .deck 요소가 칠한다.</p></div>
+</div>
+<div class="nav">다음 ▶</div>
+<script>
+  // a typical click-through deck script; the converter must not depend on it
+  var cur = 0, all = document.querySelectorAll('.slide');
+  document.querySelector('.nav').addEventListener('click', function () {
+    all[cur].classList.remove('active'); cur = (cur + 1) % all.length; all[cur].classList.add('active');
+  });
+</script>
+</body>
+</html>

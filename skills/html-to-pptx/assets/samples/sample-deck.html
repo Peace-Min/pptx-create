@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>html-to-pptx 샘플 덱</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #d1d5db; font-family: "Malgun Gothic", "맑은 고딕", sans-serif; color: #1f2937; }
+  .slide { width: 1280px; height: 720px; margin: 24px auto; background: #ffffff; position: relative; overflow: hidden; padding: 56px 72px; }
+  h1 { font-size: 54px; margin: 0 0 16px; line-height: 1.2; }
+  h2 { font-size: 36px; margin: 0 0 28px; color: #1e3a8a; }
+  p { font-size: 20px; line-height: 1.6; margin: 0 0 14px; }
+  .cover { background: linear-gradient(135deg, #1e3a8a 0%, #0ea5e9 100%); color: #fff; display: flex; flex-direction: column; justify-content: center; }
+  .cover p { font-size: 24px; opacity: .85; }
+  .tag { display: inline-block; background: rgba(255,255,255,.18); border: 1px solid rgba(255,255,255,.5); border-radius: 999px; padding: 6px 18px; font-size: 16px; margin-right: 8px; }
+  .footer { position: absolute; left: 72px; right: 72px; bottom: 28px; font-size: 14px; color: #6b7280; display: flex; justify-content: space-between; }
+  ul, ol { font-size: 22px; line-height: 1.7; margin: 0 0 12px; padding-left: 32px; }
+  .cards { display: flex; gap: 24px; }
+  .card { flex: 1; border-radius: 16px; padding: 24px; background: #f1f5f9; box-shadow: 0 6px 18px rgba(15,23,42,.12); border-top: 6px solid #0ea5e9; }
+  .card h3 { margin: 0 0 8px; font-size: 22px; }
+  .card .num { font-size: 44px; font-weight: 800; color: #0ea5e9; }
+  .card p { font-size: 16px; margin: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 18px; }
+  th { background: #1e3a8a; color: #fff; padding: 12px 16px; text-align: left; }
+  td { padding: 12px 16px; border-bottom: 1px solid #cbd5e1; }
+  td.r, th.r { text-align: right; }
+  tr:nth-child(even) td { background: #f8fafc; }
+  .grad { font-size: 40px; font-weight: 800; background: linear-gradient(90deg, #7c3aed, #ec4899); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
+  .check { list-style: none; padding-left: 0; }
+  .check li::before { content: "\2714"; color: #16a34a; margin-right: 12px; }
+  .note { border-left: 4px solid; padding: 8px 16px; color: #b45309; background: #fffbeb; }
+</style>
+</head>
+<body>
+
+<section class="slide cover">
+  <div><span class="tag">내부망</span><span class="tag">오프라인</span></div>
+  <h1>HTML 시안을<br>PPTX로 변환</h1>
+  <p>Edge 헤드리스 렌더링 + 편집 가능한 텍스트 상자 🚀</p>
+</section>
+
+<section class="slide">
+  <h2>글머리 기호와 번호 목록</h2>
+  <ul>
+    <li>배경, 그림자, 그라데이션은 <b>그림</b>으로 들어간다</li>
+    <li>글자는 <span style="color:#dc2626">색</span>과 <i>기울임</i>, <u>밑줄</u>을 유지한 채 편집할 수 있다</li>
+    <li>줄이 길어서 자동으로 넘어가는 문장도 같은 폭의 텍스트 상자로 옮겨지므로 PowerPoint에서 고쳐 써도 줄바꿈이 자연스럽게 따라간다</li>
+  </ul>
+  <ol>
+    <li>HTML 시안 작성</li>
+    <li>변환 스크립트 실행</li>
+    <li>PowerPoint에서 문구 수정</li>
+  </ol>
+  <div class="footer"><span>html-to-pptx 샘플</span><span>2 / 4</span></div>
+</section>
+
+<section class="slide">
+  <h2>카드와 표</h2>
+  <div class="cards">
+    <div class="card"><div class="num">3</div><h3>단계</h3><p>작성, 변환, 수정</p></div>
+    <div class="card"><div class="num">0</div><h3>설치</h3><p>Windows 기본 구성만 사용</p></div>
+    <div class="card"><div class="num">16:9</div><h3>비율</h3><p>1280 x 720 픽셀 기준</p></div>
+  </div>
+  <table style="margin-top:28px">
+    <tr><th>항목</th><th>처리 방식</th><th class="r">편집</th></tr>
+    <tr><td>본문 글자</td><td>텍스트 상자</td><td class="r">가능</td></tr>
+    <tr><td>표 선, 배경색</td><td>배경 그림</td><td class="r">불가</td></tr>
+  </table>
+  <div class="footer"><span>html-to-pptx 샘플</span><span>3 / 4</span></div>
+</section>
+
+<section class="slide">
+  <h2>그림으로 남는 것</h2>
+  <div class="grad">그라데이션 글자는 그림으로 남는다</div>
+  <ul class="check">
+    <li>가상 요소로 넣은 체크 표시는 그림이다</li>
+    <li>옆의 문장은 편집할 수 있다</li>
+  </ul>
+  <p class="note">색을 지정하지 않은 테두리(currentColor)도 글자를 숨길 때 함께 사라지지 않는다.</p>
+  <svg width="220" height="80" viewBox="0 0 220 80"><rect x="2" y="2" width="216" height="76" rx="12" fill="#ecfeff" stroke="#0891b2" stroke-width="3"/><text x="110" y="48" text-anchor="middle" font-size="22" fill="#0e7490">SVG 글자</text></svg>
+  <div class="footer"><span>html-to-pptx 샘플</span><span>4 / 4</span></div>
+</section>
+
+</body>
+</html>

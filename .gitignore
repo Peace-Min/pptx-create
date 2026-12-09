@@ -1,0 +1,7 @@
+# generated presentations and conversion by-products are never committed
+*.pptx
+*.pdf
+out/
+tmp/
+*.log
+.vs/
