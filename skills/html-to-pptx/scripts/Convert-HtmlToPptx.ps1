@@ -4,8 +4,10 @@
   Convert a slide-style HTML file into a PowerPoint .pptx, offline, with no installs.
 .DESCRIPTION
   Renders the HTML in the Edge (or Chrome) that is already on the PC, headless, and writes a
-  .pptx where every slide is the rendered picture of the HTML slide plus editable text boxes
-  placed over it. Uses only Windows PowerShell 5.1 and .NET Framework classes.
+  .pptx made of objects PowerPoint can edit: boxes become shapes, <table> becomes a table,
+  text becomes text boxes, a box and what it holds become a group. Only what has no shape
+  equivalent (img, svg, image backgrounds, pseudo-elements) is inserted as a picture.
+  Uses only Windows PowerShell 5.1 and .NET Framework classes.
 
   Messages are ASCII on purpose: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 .PARAMETER Path
@@ -13,7 +15,9 @@
 .PARAMETER OutFile
   The .pptx to write. Default: next to the HTML, same base name.
 .PARAMETER Mode
-  hybrid (default): picture without text + editable text boxes.
+  native (default): shapes, tables, groups, text boxes; pictures only where needed.
+  hybrid: one background picture of the whole slide + editable text boxes. Closest look,
+          but only the text can be edited.
   image: picture only, nothing editable, exact look.
 .PARAMETER SlideSelector
   CSS selector of the slide elements. Default: auto-detect (.slide, [data-slide], ...).
@@ -40,7 +44,7 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)][string]$Path,
     [string]$OutFile,
-    [ValidateSet('hybrid', 'image')][string]$Mode = 'hybrid',
+    [ValidateSet('native', 'hybrid', 'image')][string]$Mode = 'native',
     [string]$SlideSelector,
     [ValidateRange(320, 7680)][int]$Width = 1280,
     [ValidateRange(240, 4320)][int]$Height = 720,
@@ -225,7 +229,7 @@ function Get-ErrTail([string]$StdOutFile) {
 # 3. extract pass (measures every slide at an exact viewport)
 # ------------------------------------------------------------------------------------------
 function Invoke-Extract([int]$W, [int]$H, [ref]$Dw, [ref]$Dh) {
-    $page = New-Page @{ mode = 'extract'; selector = $(if ($SlideSelector) { $SlideSelector } else { $null }) } 'extract.html'
+    $page = New-Page @{ mode = 'extract'; native = ($Mode -eq 'native'); selector = $(if ($SlideSelector) { $SlideSelector } else { $null }) } 'extract.html'
     $res = $null
     for ($try = 0; $try -lt 3; $try++) {
         $out = Join-Path $script:TempDir "extract-$try.txt"
@@ -309,8 +313,108 @@ function Limit-Png([string]$File, [int]$MaxW, [int]$MaxH) {
     try { $crop.Save($File, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $crop.Dispose() }
 }
 
+# native mode: pictures are only made for what has no shape equivalent (img, svg, image
+# backgrounds, pseudo-elements). The page is captured once with everything else blanked on a
+# transparent background, and each picture is cut out of that capture.
+$slideMedia = New-Object System.Collections.ArrayList     # per slide: .png files, rId2 onward
+$alphaOk = $false
+if ($Mode -eq 'native') {
+    if (-not ('H2PAlpha' -as [type])) {
+        try {
+            Add-Type -ReferencedAssemblies System.Drawing -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+public static class H2PAlpha {
+    // bounding box of the non-transparent pixels inside a region; null when the region is empty
+    public static int[] Bounds(Bitmap b, int x, int y, int w, int h) {
+        Rectangle r = Rectangle.Intersect(new Rectangle(x, y, w, h), new Rectangle(0, 0, b.Width, b.Height));
+        if (r.Width <= 0 || r.Height <= 0) { return null; }
+        BitmapData d = b.LockBits(r, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try {
+            byte[] row = new byte[r.Width * 4];
+            int minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+            for (int j = 0; j < r.Height; j++) {
+                Marshal.Copy(new IntPtr(d.Scan0.ToInt64() + (long)j * d.Stride), row, 0, row.Length);
+                for (int i = 0; i < r.Width; i++) {
+                    if (row[i * 4 + 3] > 8) {
+                        if (i < minX) { minX = i; }
+                        if (i > maxX) { maxX = i; }
+                        if (j < minY) { minY = j; }
+                        if (j > maxY) { maxY = j; }
+                    }
+                }
+            }
+            if (maxX < 0) { return null; }
+            return new int[] { r.X + minX, r.Y + minY, maxX - minX + 1, maxY - minY + 1 };
+        } finally { b.UnlockBits(d); }
+    }
+}
+'@
+        } catch { }
+    }
+    $alphaOk = [bool]('H2PAlpha' -as [type])
+}
+
+function Add-PicItems($Items, $List) {
+    foreach ($it in @($Items)) {
+        if (-not $it -or -not $it.ContainsKey('k')) { continue }
+        if ($it['k'] -eq 'pic') { [void]$List.Add($it) }
+        elseif ($it['k'] -eq 'g') { Add-PicItems $it['items'] $List }
+    }
+}
+
 $shots = @()
-for ($i = 0; $i -lt $slides.Count; $i++) {
+for ($i = 0; $Mode -eq 'native' -and $i -lt $slides.Count; $i++) {
+    $sw = [double]$slides[$i]['w']; $sh = [double]$slides[$i]['h']
+    $media = New-Object System.Collections.ArrayList
+    $pics = New-Object System.Collections.ArrayList
+    $bg = $slides[$i]['bg']
+    if ($bg -and $bg.ContainsKey('pic')) { [void]$pics.Add($bg['pic']) }
+    Add-PicItems $slides[$i]['items'] $pics
+    if ($pics.Count -gt 0) {
+        $cfg = @{
+            mode = 'shot'; native = $true; index = $i; w = $sw; h = $sh
+            selector = $(if ($SlideSelector) { $SlideSelector } else { $null })
+        }
+        $page = New-Page $cfg "shot-$i.html"
+        $png = Join-Path $script:TempDir "slide-$i.png"
+        $out = Join-Path $script:TempDir "shot-$i.txt"
+        $ww = [int][Math]::Ceiling($sw); $wh = [int][Math]::Ceiling($sh)
+        $ok = Invoke-Browser $page @("--window-size=$ww,$wh", "--force-device-scale-factor=$Scale",
+            '--default-background-color=00000000', "--screenshot=`"$png`"", '--dump-dom') $out
+        if (-not $ok -or -not (Test-Path -LiteralPath $png)) {
+            Stop-Run 4 ("No picture was produced for slide $($i + 1). Browser said: " + (Get-ErrTail $out))
+        }
+        $bmp = New-Object System.Drawing.Bitmap($png)
+        try {
+            $n = 0
+            foreach ($p in $pics) {
+                $rx = [int][Math]::Floor(([double]$p['x']) * $Scale); $ry = [int][Math]::Floor(([double]$p['y']) * $Scale)
+                $rw = [int][Math]::Ceiling(([double]$p['w']) * $Scale); $rh = [int][Math]::Ceiling(([double]$p['h']) * $Scale)
+                $b = $null
+                if ($alphaOk) { $b = [H2PAlpha]::Bounds($bmp, $rx, $ry, $rw, $rh) }
+                else {
+                    $x1 = [Math]::Max(0, $rx); $y1 = [Math]::Max(0, $ry)
+                    $x2 = [Math]::Min($bmp.Width, $rx + $rw); $y2 = [Math]::Min($bmp.Height, $ry + $rh)
+                    if ($x2 -gt $x1 -and $y2 -gt $y1) { $b = @($x1, $y1, ($x2 - $x1), ($y2 - $y1)) }
+                }
+                if (-not $b) { $p['skip'] = 1; continue }      # nothing painted there
+                $crop = $bmp.Clone((New-Object System.Drawing.Rectangle($b[0], $b[1], $b[2], $b[3])), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                $f = Join-Path $script:TempDir "pic-$i-$n.png"
+                try { $crop.Save($f, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $crop.Dispose() }
+                $p['x'] = $b[0] / $Scale; $p['y'] = $b[1] / $Scale; $p['w'] = $b[2] / $Scale; $p['h'] = $b[3] / $Scale
+                [void]$media.Add($f)
+                $p['rid'] = "rId$(1 + $media.Count)"
+                $n++
+            }
+        } finally { $bmp.Dispose() }
+    }
+    [void]$slideMedia.Add($media)
+    Write-Host ("  slide {0,3}: pictures {1}" -f ($i + 1), $media.Count)
+}
+for ($i = 0; $Mode -ne 'native' -and $i -lt $slides.Count; $i++) {
     $sw = [double]$slides[$i]['w']; $sh = [double]$slides[$i]['h']
     $cfg = @{
         mode = 'shot'; index = $i; hideText = ($Mode -eq 'hybrid'); w = $sw; h = $sh
@@ -336,6 +440,9 @@ for ($i = 0; $i -lt $slides.Count; $i++) {
     }
     Limit-Png $png ([int][Math]::Round($sw * $Scale)) ([int][Math]::Round($sh * $Scale))
     $shots += $png
+    $one = New-Object System.Collections.ArrayList
+    [void]$one.Add($png)
+    [void]$slideMedia.Add($one)
     Write-Host ("  slide {0,3}: picture ok, text boxes {1}" -f ($i + 1), $(if ($Mode -eq 'hybrid') { @($slides[$i]['items']).Count } else { 0 }))
 }
 
@@ -408,16 +515,15 @@ function Get-RunProps($run, [string]$Tag, [double]$k) {
         $clr = "<a:srgbClr val=`"$($run['c'])`"><a:alpha val=`"$([int][Math]::Round($alpha * 100000))`"/></a:srgbClr>"
     }
     $font = ConvertTo-XmlText (Resolve-Font ([string]$run['f']))
+    if ($run.ContainsKey('grad')) {
+        return "<a:$Tag $attr>$(Get-FillXml @{ grad = $run['grad'] })<a:latin typeface=`"$font`"/><a:ea typeface=`"$font`"/><a:cs typeface=`"$font`"/></a:$Tag>"
+    }
     return "<a:$Tag $attr><a:solidFill>$clr</a:solidFill><a:latin typeface=`"$font`"/><a:ea typeface=`"$font`"/><a:cs typeface=`"$font`"/></a:$Tag>"
 }
 
-function Get-TextBoxXml($item, [int]$ShapeId, [double]$k, [long]$OffX, [long]$OffY) {
-    # $k = EMU per CSS px for this slide; $OffX/$OffY = where the slide picture starts on the page
-    $x = $OffX + [long][Math]::Round(([double]$item['x']) * $k); $y = $OffY + [long][Math]::Round(([double]$item['y']) * $k)
-    $cx = [long][Math]::Max(1, [Math]::Round(([double]$item['w']) * $k)); $cy = [long][Math]::Max(1, [Math]::Round(([double]$item['h']) * $k))
-    $wrap = 'none'; if ([int]$item['wrap']) { $wrap = 'square' }
-    $ppr = "algn=`"$($item['al'])`""
-    $marL = 0
+function Get-ParasXml($item, [double]$k, [string]$Align, $Fallback) {
+    # paragraphs of one text item: runs are split into paragraphs at <br>
+    $ppr = "algn=`"$Align`""
     if ($item.ContainsKey('bu')) {
         $marL = [long][Math]::Round(([double]$item['ind']) * $k)
         $ppr += " marL=`"$marL`" indent=`"-$marL`""
@@ -430,11 +536,6 @@ function Get-TextBoxXml($item, [int]$ShapeId, [double]$k, [long]$OffX, [long]$Of
         if ($pts -gt 0) { $lnSpc = "<a:lnSpc><a:spcPts val=`"$pts`"/></a:lnSpc>" }
     }
     $sb = New-Object Text.StringBuilder
-    [void]$sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$ShapeId`" name=`"Text $ShapeId`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr>")
-    [void]$sb.Append("<p:spPr><a:xfrm><a:off x=`"$x`" y=`"$y`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></a:xfrm><a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>")
-    [void]$sb.Append("<p:txBody><a:bodyPr wrap=`"$wrap`" lIns=`"0`" tIns=`"0`" rIns=`"0`" bIns=`"0`" anchor=`"$($item['anc'])`" rtlCol=`"0`"><a:noAutofit/></a:bodyPr><a:lstStyle/>")
-
-    # split runs into paragraphs at <br>
     $paras = New-Object System.Collections.ArrayList
     $cur = New-Object System.Collections.ArrayList
     foreach ($r in @($item['runs'])) {
@@ -442,7 +543,7 @@ function Get-TextBoxXml($item, [int]$ShapeId, [double]$k, [long]$OffX, [long]$Of
         else { [void]$cur.Add($r) }
     }
     [void]$paras.Add($cur)
-    $lastRun = $null
+    $lastRun = $Fallback
     foreach ($r in @($item['runs'])) { if (-not $r.ContainsKey('br')) { $lastRun = $r; break } }
     $pi = 0
     foreach ($p in $paras) {
@@ -465,7 +566,261 @@ function Get-TextBoxXml($item, [int]$ShapeId, [double]$k, [long]$OffX, [long]$Of
         [void]$sb.Append('</a:p>')
         $pi++
     }
+    return $sb.ToString()
+}
+
+function Get-TextBoxXml($item, [int]$ShapeId, [double]$k, [long]$OffX, [long]$OffY) {
+    # $k = EMU per CSS px for this slide; $OffX/$OffY = where the slide starts on the page
+    $x = $OffX + [long][Math]::Round(([double]$item['x']) * $k); $y = $OffY + [long][Math]::Round(([double]$item['y']) * $k)
+    $cx = [long][Math]::Max(1, [Math]::Round(([double]$item['w']) * $k)); $cy = [long][Math]::Max(1, [Math]::Round(([double]$item['h']) * $k))
+    $wrap = 'none'; if ([int]$item['wrap']) { $wrap = 'square' }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$ShapeId`" name=`"Text $ShapeId`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr>")
+    [void]$sb.Append("<p:spPr><a:xfrm><a:off x=`"$x`" y=`"$y`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></a:xfrm><a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>")
+    [void]$sb.Append("<p:txBody><a:bodyPr wrap=`"$wrap`" lIns=`"0`" tIns=`"0`" rIns=`"0`" bIns=`"0`" anchor=`"$($item['anc'])`" rtlCol=`"0`"><a:noAutofit/></a:bodyPr><a:lstStyle/>")
+    [void]$sb.Append((Get-ParasXml $item $k ([string]$item['al']) $null))
     [void]$sb.Append('</p:txBody></p:sp>')
+    return $sb.ToString()
+}
+
+# ---- native objects: shapes, tables, groups, pictures ----------------------------------------
+$script:NextId = 2
+$script:Stat = @{ text = 0; shape = 0; table = 0; pic = 0; group = 0 }
+function New-Id { $id = $script:NextId; $script:NextId++; return $id }
+function Get-Emu([double]$Px, [double]$k) { return [long][Math]::Round($Px * $k) }
+
+function Get-ClrXml([string]$Hex, [double]$Alpha) {
+    if ($Alpha -lt 0.995) {
+        return "<a:srgbClr val=`"$Hex`"><a:alpha val=`"$([int][Math]::Round([Math]::Max(0.0, $Alpha) * 100000))`"/></a:srgbClr>"
+    }
+    return "<a:srgbClr val=`"$Hex`"/>"
+}
+
+function Get-FillXml($Fill) {
+    if (-not $Fill) { return '<a:noFill/>' }
+    if ($Fill.ContainsKey('grad')) {
+        $g = $Fill['grad']
+        $sb = New-Object Text.StringBuilder
+        [void]$sb.Append('<a:gradFill rotWithShape="1"><a:gsLst>')
+        $prev = 0
+        foreach ($st in @($g['stops'])) {
+            $pos = [int][Math]::Round(([double]$st['p']) * 1000)
+            if ($pos -lt $prev) { $pos = $prev }
+            if ($pos -gt 100000) { $pos = 100000 }
+            $prev = $pos
+            [void]$sb.Append("<a:gs pos=`"$pos`">").Append((Get-ClrXml ([string]$st['c']) ([double]$st['a']))).Append('</a:gs>')
+        }
+        $ang = [int][Math]::Round(([double]$g['ang']) * 60000)
+        [void]$sb.Append("</a:gsLst><a:lin ang=`"$ang`" scaled=`"0`"/></a:gradFill>")
+        return $sb.ToString()
+    }
+    return "<a:solidFill>$(Get-ClrXml ([string]$Fill['c']) ([double]$Fill['a']))</a:solidFill>"
+}
+
+function Get-LnXml($Ln, [double]$k, [string]$Tag) {
+    if (-not $Ln) { return "<a:$Tag><a:noFill/></a:$Tag>" }
+    $w = [long][Math]::Max(3175, (Get-Emu ([double]$Ln['w']) $k))
+    $dash = ''
+    if ($Ln['d']) { $dash = "<a:prstDash val=`"$($Ln['d'])`"/>" }
+    return "<a:$Tag w=`"$w`"><a:solidFill>$(Get-ClrXml ([string]$Ln['c']) ([double]$Ln['a']))</a:solidFill>$dash</a:$Tag>"
+}
+
+function Get-ShapeXml($it, [double]$k, [long]$OffX, [long]$OffY) {
+    $id = New-Id
+    $script:Stat.shape++
+    $w = [double]$it['w']; $h = [double]$it['h']
+    $x = $OffX + (Get-Emu ([double]$it['x']) $k); $y = $OffY + (Get-Emu ([double]$it['y']) $k)
+    $cx = [long][Math]::Max(1, (Get-Emu $w $k)); $cy = [long][Math]::Max(1, (Get-Emu $h $k))
+    $rad = [double]$it['rad']; $min = [Math]::Min($w, $h)
+    $geom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+    if ($rad -ge 0.75 -and $min -gt 0) {
+        if ($rad -ge ($min / 2 - 0.6) -and [Math]::Abs($w - $h) -lt 1.5) {
+            $geom = '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>'
+        } else {
+            $adj = [int][Math]::Min(50000, [Math]::Round($rad / $min * 100000))
+            $geom = "<a:prstGeom prst=`"roundRect`"><a:avLst><a:gd name=`"adj`" fmla=`"val $adj`"/></a:avLst></a:prstGeom>"
+        }
+    }
+    $fill = Get-FillXml $it['fill']
+    $ln = '<a:ln><a:noFill/></a:ln>'
+    if ($it.ContainsKey('ln')) { $ln = Get-LnXml $it['ln'] $k 'ln' }
+    $fx = ''
+    if ($it.ContainsKey('sh')) {
+        $s = $it['sh']
+        $dx = [double]$s['x']; $dy = [double]$s['y']
+        $dist = Get-Emu ([Math]::Sqrt($dx * $dx + $dy * $dy)) $k
+        $deg = [Math]::Atan2($dy, $dx) * 180 / [Math]::PI
+        if ($deg -lt 0) { $deg += 360 }
+        $dir = [int][Math]::Round($deg * 60000)
+        $blur = Get-Emu ([double]$s['blur']) $k
+        $fx = "<a:effectLst><a:outerShdw blurRad=`"$blur`" dist=`"$dist`" dir=`"$dir`" algn=`"ctr`" rotWithShape=`"0`">$(Get-ClrXml ([string]$s['c']) ([double]$s['a']))</a:outerShdw></a:effectLst>"
+    }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Shape $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>")
+    [void]$sb.Append("<p:spPr><a:xfrm><a:off x=`"$x`" y=`"$y`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></a:xfrm>$geom$fill$ln$fx</p:spPr>")
+    if ($it.ContainsKey('text')) {
+        # the text keeps the place it has in the HTML: insets are the measured gaps to the box
+        $tx = $it['text']
+        $l = [Math]::Max(0.0, ([double]$tx['x']) - ([double]$it['x']))
+        $t = [Math]::Max(0.0, ([double]$tx['y']) - ([double]$it['y']))
+        $r = [Math]::Max(0.0, ([double]$it['x']) + $w - ([double]$tx['x']) - ([double]$tx['w']))
+        $b = [Math]::Max(0.0, ([double]$it['y']) + $h - ([double]$tx['y']) - ([double]$tx['h']))
+        $wrap = 'none'; if ([int]$tx['wrap']) { $wrap = 'square' }
+        $al = [string]$tx['al']
+        $anc = [string]$tx['anc']
+        if ([int]$tx['vc']) { $anc = 'ctr'; $t = 0; $b = 0 }
+        if ([int]$tx['hc'] -and $wrap -eq 'none') { $al = 'ctr'; $l = 0; $r = 0 }
+        [void]$sb.Append("<p:txBody><a:bodyPr wrap=`"$wrap`" lIns=`"$(Get-Emu $l $k)`" tIns=`"$(Get-Emu $t $k)`" rIns=`"$(Get-Emu $r $k)`" bIns=`"$(Get-Emu $b $k)`" anchor=`"$anc`" rtlCol=`"0`"><a:noAutofit/></a:bodyPr><a:lstStyle/>")
+        [void]$sb.Append((Get-ParasXml $tx $k $al $null))
+        [void]$sb.Append('</p:txBody>')
+    }
+    [void]$sb.Append('</p:sp>')
+    return $sb.ToString()
+}
+
+function Get-PicXml($it, [double]$k, [long]$OffX, [long]$OffY) {
+    if ($it.ContainsKey('skip') -or -not $it.ContainsKey('rid')) { return '' }
+    $id = New-Id
+    $script:Stat.pic++
+    $x = $OffX + (Get-Emu ([double]$it['x']) $k); $y = $OffY + (Get-Emu ([double]$it['y']) $k)
+    $cx = [long][Math]::Max(1, (Get-Emu ([double]$it['w']) $k)); $cy = [long][Math]::Max(1, (Get-Emu ([double]$it['h']) $k))
+    return "<p:pic><p:nvPicPr><p:cNvPr id=`"$id`" name=`"Picture $id`"/><p:cNvPicPr><a:picLocks noChangeAspect=`"1`"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>" +
+        "<p:blipFill><a:blip r:embed=`"$($it['rid'])`"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>" +
+        "<p:spPr><a:xfrm><a:off x=`"$x`" y=`"$y`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></a:xfrm><a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+}
+
+function Get-TableXml($it, [double]$k, [long]$OffX, [long]$OffY) {
+    $id = New-Id
+    $script:Stat.table++
+    $x = $OffX + (Get-Emu ([double]$it['x']) $k); $y = $OffY + (Get-Emu ([double]$it['y']) $k)
+    $defRun = $null
+    foreach ($row in @($it['rows'])) {
+        foreach ($c in @($row['cells'])) {
+            if ($defRun -or -not $c.ContainsKey('runs')) { continue }
+            foreach ($r in @($c['runs'])) { if (-not $r.ContainsKey('br')) { $defRun = $r; break } }
+        }
+    }
+    $emptyP = '<a:p><a:endParaRPr lang="ko-KR" sz="1200"/></a:p>'
+    if ($defRun) { $emptyP = '<a:p>' + (Get-RunProps $defRun 'endParaRPr' $k) + '</a:p>' }
+    $grid = New-Object Text.StringBuilder
+    $cx = [long]0
+    foreach ($cw in @($it['cols'])) {
+        $e = [long][Math]::Max(1, (Get-Emu ([double]$cw) $k)); $cx += $e
+        [void]$grid.Append("<a:gridCol w=`"$e`"/>")
+    }
+    $body = New-Object Text.StringBuilder
+    $cy = [long]0
+    foreach ($row in @($it['rows'])) {
+        $rh = [long][Math]::Max(1, (Get-Emu ([double]$row['h']) $k)); $cy += $rh
+        [void]$body.Append("<a:tr h=`"$rh`">")
+        foreach ($c in @($row['cells'])) {
+            if ($c.ContainsKey('empty')) {
+                [void]$body.Append("<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>$emptyP</a:txBody><a:tcPr><a:lnL><a:noFill/></a:lnL><a:lnR><a:noFill/></a:lnR><a:lnT><a:noFill/></a:lnT><a:lnB><a:noFill/></a:lnB><a:noFill/></a:tcPr></a:tc>")
+                continue
+            }
+            if ($c.ContainsKey('hm')) {
+                $at = ''
+                if ([int]$c['gs'] -gt 1) { $at += " gridSpan=`"$([int]$c['gs'])`"" }
+                if ([int]$c['hm']) { $at += ' hMerge="1"' }
+                if ([int]$c['vm']) { $at += ' vMerge="1"' }
+                [void]$body.Append("<a:tc$at><a:txBody><a:bodyPr/><a:lstStyle/>$emptyP</a:txBody><a:tcPr/></a:tc>")
+                continue
+            }
+            $at = ''
+            if ([int]$c['cs'] -gt 1) { $at += " gridSpan=`"$([int]$c['cs'])`"" }
+            if ([int]$c['rs'] -gt 1) { $at += " rowSpan=`"$([int]$c['rs'])`"" }
+            $paras = $emptyP
+            if (@($c['runs']).Count -gt 0) { $paras = Get-ParasXml $c $k ([string]$c['al']) $defRun }
+            $pad = @($c['pad'])
+            # one pixel less top and bottom: a PowerPoint row grows when its text does not fit
+            $mL = Get-Emu ([double]$pad[0]) $k; $mR = Get-Emu ([double]$pad[2]) $k
+            $mT = Get-Emu ([Math]::Max(0.0, ([double]$pad[1]) - 1)) $k; $mB = Get-Emu ([Math]::Max(0.0, ([double]$pad[3]) - 1)) $k
+            [void]$body.Append("<a:tc$at><a:txBody><a:bodyPr/><a:lstStyle/>$paras</a:txBody>")
+            [void]$body.Append("<a:tcPr marL=`"$mL`" marR=`"$mR`" marT=`"$mT`" marB=`"$mB`" anchor=`"$($c['anc'])`">")
+            [void]$body.Append((Get-LnXml $c['bL'] $k 'lnL')).Append((Get-LnXml $c['bR'] $k 'lnR'))
+            [void]$body.Append((Get-LnXml $c['bT'] $k 'lnT')).Append((Get-LnXml $c['bB'] $k 'lnB'))
+            [void]$body.Append((Get-FillXml $c['fill'])).Append('</a:tcPr></a:tc>')
+        }
+        [void]$body.Append('</a:tr>')
+    }
+    return "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=`"$id`" name=`"Table $id`"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=`"1`"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>" +
+        "<p:xfrm><a:off x=`"$x`" y=`"$y`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></p:xfrm>" +
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/>' +
+        "<a:tblGrid>$($grid.ToString())</a:tblGrid>$($body.ToString())</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+function Add-Bounds($it, $B) {
+    if ($it.ContainsKey('k') -and $it['k'] -eq 'g') { foreach ($c in @($it['items'])) { Add-Bounds $c $B }; return }
+    if ($it.ContainsKey('k') -and $it['k'] -eq 'pic' -and ($it.ContainsKey('skip') -or -not $it.ContainsKey('rid'))) { return }
+    $x = [double]$it['x']; $y = [double]$it['y']
+    $B.x1 = [Math]::Min($B.x1, $x); $B.y1 = [Math]::Min($B.y1, $y)
+    $B.x2 = [Math]::Max($B.x2, $x + [double]$it['w']); $B.y2 = [Math]::Max($B.y2, $y + [double]$it['h'])
+}
+
+function Get-ItemXml($it, [double]$k, [long]$OffX, [long]$OffY) {
+    if (-not $it.ContainsKey('k')) {
+        $script:Stat.text++
+        return (Get-TextBoxXml $it (New-Id) $k $OffX $OffY)
+    }
+    $kind = [string]$it['k']
+    if ($kind -eq 's') { return (Get-ShapeXml $it $k $OffX $OffY) }
+    if ($kind -eq 'tbl') { return (Get-TableXml $it $k $OffX $OffY) }
+    if ($kind -eq 'pic') { return (Get-PicXml $it $k $OffX $OffY) }
+    if ($kind -ne 'g') { return '' }
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($c in @($it['items'])) {
+        $px = Get-ItemXml $c $k $OffX $OffY
+        if ($px) { [void]$parts.Add($px) }
+    }
+    if ($parts.Count -eq 0) { return '' }
+    if ($parts.Count -eq 1) { return [string]$parts[0] }
+    $B = @{ x1 = [double]::MaxValue; y1 = [double]::MaxValue; x2 = [double]::MinValue; y2 = [double]::MinValue }
+    Add-Bounds $it $B
+    $gx = $OffX + (Get-Emu $B.x1 $k); $gy = $OffY + (Get-Emu $B.y1 $k)
+    $gw = [long][Math]::Max(1, (Get-Emu ($B.x2 - $B.x1) $k)); $gh = [long][Math]::Max(1, (Get-Emu ($B.y2 - $B.y1) $k))
+    $id = New-Id
+    $script:Stat.group++
+    return "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=`"$id`" name=`"Group $id`"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>" +
+        "<p:grpSpPr><a:xfrm><a:off x=`"$gx`" y=`"$gy`"/><a:ext cx=`"$gw`" cy=`"$gh`"/><a:chOff x=`"$gx`" y=`"$gy`"/><a:chExt cx=`"$gw`" cy=`"$gh`"/></a:xfrm></p:grpSpPr>" +
+        ($parts -join '') + '</p:grpSp>'
+}
+
+function Get-NativeSlideXml($slide) {
+    $sw = [double]$slide['w']; $sh = [double]$slide['h']
+    $k = [Math]::Min($SLIDE_CX / $sw, $SLIDE_CY / $sh)
+    $pw = [long][Math]::Round($sw * $k); $ph = [long][Math]::Round($sh * $k)
+    $offX = [long][Math]::Round(($SLIDE_CX - $pw) / 2); $offY = [long][Math]::Round(($SLIDE_CY - $ph) / 2)
+    $full = ($offX -lt 9525 -and $offY -lt 9525)
+    if ($full) { $offX = 0; $offY = 0 }
+    $script:NextId = 2
+    $bg = $slide['bg']
+    $bgPic = $null; $bgFill = ''
+    if ($bg -and $bg.ContainsKey('pic')) {
+        if ($bg['pic'].ContainsKey('rid') -and -not $bg['pic'].ContainsKey('skip')) { $bgPic = $bg['pic'] }
+    } elseif ($bg) {
+        if ($bg.ContainsKey('a')) { $bg['a'] = 1 }
+        $bgFill = Get-FillXml $bg
+    }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append($XMLHEAD).Append("<p:sld $NSDECL><p:cSld>")
+    if ($full -and $bgPic) {
+        [void]$sb.Append("<p:bg><p:bgPr><a:blipFill dpi=`"0`" rotWithShape=`"1`"><a:blip r:embed=`"$($bgPic['rid'])`"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>")
+    } elseif ($full -and $bgFill) {
+        [void]$sb.Append("<p:bg><p:bgPr>$bgFill<a:effectLst/></p:bgPr></p:bg>")
+    }
+    [void]$sb.Append('<p:spTree>').Append($GRP)
+    if (-not $full) {
+        # a slide of another shape sits centered on the page: its backdrop becomes an object
+        if ($bgPic) {
+            $bgPic['x'] = 0; $bgPic['y'] = 0; $bgPic['w'] = $sw; $bgPic['h'] = $sh
+            [void]$sb.Append((Get-PicXml $bgPic $k $offX $offY))
+        } elseif ($bgFill) {
+            $id = New-Id
+            [void]$sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Backdrop $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=`"$offX`" y=`"$offY`"/><a:ext cx=`"$pw`" cy=`"$ph`"/></a:xfrm><a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$bgFill<a:ln><a:noFill/></a:ln></p:spPr></p:sp>")
+        }
+    }
+    foreach ($it in @($slide['items'])) { [void]$sb.Append((Get-ItemXml $it $k $offX $offY)) }
+    [void]$sb.Append('</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>')
     return $sb.ToString()
 }
 
@@ -539,6 +894,7 @@ $INTERNAL = [System.IO.Packaging.TargetMode]::Internal
 
 $tmpOut = Join-Path $script:TempDir 'out.pptx'
 $textBoxTotal = 0
+$mediaNo = 0
 try {
     $pkg = [System.IO.Packaging.Package]::Open($tmpOut, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite)
     try {
@@ -554,13 +910,19 @@ try {
         [void]$layout.CreateRelationship((New-Uri '../slideMasters/slideMaster1.xml'), $INTERNAL, "$REL/slideMaster", 'rId1')
         for ($i = 0; $i -lt $slides.Count; $i++) {
             $n = $i + 1
-            $sp = Add-XmlPart $pkg "/ppt/slides/slide$n.xml" "$CT.slide+xml" (Get-SlideXml $slides[$i])
+            $xml = $(if ($Mode -eq 'native') { Get-NativeSlideXml $slides[$i] } else { Get-SlideXml $slides[$i] })
+            $sp = Add-XmlPart $pkg "/ppt/slides/slide$n.xml" "$CT.slide+xml" $xml
             [void]$sp.CreateRelationship((New-Uri '../slideLayouts/slideLayout1.xml'), $INTERNAL, "$REL/slideLayout", 'rId1')
-            [void]$sp.CreateRelationship((New-Uri "../media/image$n.png"), $INTERNAL, "$REL/image", 'rId2')
-            $img = $pkg.CreatePart((New-Uri "/ppt/media/image$n.png"), 'image/png', [System.IO.Packaging.CompressionOption]::NotCompressed)
-            $bytes = [IO.File]::ReadAllBytes($shots[$i])
-            $st = $img.GetStream([IO.FileMode]::Create, [IO.FileAccess]::Write)
-            try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Dispose() }
+            $m = 0
+            foreach ($file in $slideMedia[$i]) {
+                $mediaNo++
+                [void]$sp.CreateRelationship((New-Uri "../media/image$mediaNo.png"), $INTERNAL, "$REL/image", "rId$(2 + $m)")
+                $img = $pkg.CreatePart((New-Uri "/ppt/media/image$mediaNo.png"), 'image/png', [System.IO.Packaging.CompressionOption]::NotCompressed)
+                $bytes = [IO.File]::ReadAllBytes($file)
+                $st = $img.GetStream([IO.FileMode]::Create, [IO.FileAccess]::Write)
+                try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Dispose() }
+                $m++
+            }
             [void]$pres.CreateRelationship((New-Uri "slides/slide$n.xml"), $INTERNAL, "$REL/slide", "rId$(3 + $i)")
             if ($Mode -eq 'hybrid') { $textBoxTotal += @($slides[$i]['items']).Count }
         }
@@ -592,6 +954,7 @@ try {
 # ------------------------------------------------------------------------------------------
 $keptClip = 0; $keptOut = 0
 foreach ($s in $slides) { $keptClip += [int]$s['kept']['clipText']; $keptOut += [int]$s['kept']['outside'] }
+if ($Mode -eq 'native' -and $keptClip -gt 0) { Write-Host "note    : $keptClip gradient-filled text block(s) use a gradient this tool cannot copy; they became plain-colored text." }
 if ($Mode -eq 'hybrid' -and $keptClip -gt 0) { Write-Host "note    : $keptClip gradient-filled text block(s) were left in the picture (not editable)." }
 if ($missingFonts.Count -gt 0) {
     Write-Host ("note    : CSS fonts not installed on this PC, replaced by a fallback: " + (@($missingFonts) -join ', '))
@@ -600,5 +963,11 @@ $size = (Get-Item -LiteralPath $OutFile).Length
 if ($KeepTemp) { Write-Host "temp    : $script:TempDir" }
 else { Remove-Item -LiteralPath $script:TempDir -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host "output  : $OutFile ($([Math]::Round($size / 1KB)) KB)"
+if ($Mode -eq 'native') {
+    $textBoxTotal = $script:Stat.text
+    Write-Host ("objects : shapes {0}, tables {1}, pictures {2}, text boxes {3}, groups {4}" -f $script:Stat.shape, $script:Stat.table, $script:Stat.pic, $script:Stat.text, $script:Stat.group)
+    Write-Host ("RESULT: OK mode=native slides={0} shapes={1} tables={2} pictures={3} textboxes={4} warnings={5}" -f $slides.Count, $script:Stat.shape, $script:Stat.table, $script:Stat.pic, $textBoxTotal, $script:Warnings.Count)
+    exit 0
+}
 Write-Host ("RESULT: OK mode={0} slides={1} textboxes={2} warnings={3}" -f $Mode, $slides.Count, $textBoxTotal, $script:Warnings.Count)
 exit 0

@@ -36,7 +36,7 @@ function Invoke-Convert([string[]]$ScriptArgs) {
 function Read-Pptx([string]$File) {
     $pkg = [System.IO.Packaging.Package]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read)
     try {
-        $info = @{ Slides = 0; Texts = @{}; Boxes = @{}; Images = 0; Cx = 0; Cy = 0 }
+        $info = @{ Slides = 0; Texts = @{}; Boxes = @{}; Images = 0; Cx = 0; Cy = 0; Xml = @{}; Ns = @{} }
         foreach ($part in $pkg.GetParts()) {
             $u = $part.Uri.OriginalString
             if ($u -match '^/ppt/slides/slide(\d+)\.xml$') {
@@ -48,6 +48,7 @@ function Read-Pptx([string]$File) {
                 $ns.AddNamespace('p', 'http://schemas.openxmlformats.org/presentationml/2006/main')
                 $info.Slides++
                 $info.Boxes[$n] = $xd.SelectNodes('//p:sp', $ns).Count
+                $info.Xml[$n] = $xd; $info.Ns[$n] = $ns
                 $info.Texts[$n] = (@($xd.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText }) -join '|')
             } elseif ($u -match '^/ppt/media/') {
                 $info.Images++
@@ -64,9 +65,35 @@ function Read-Pptx([string]$File) {
     } finally { $pkg.Close() }
 }
 
+function Count-Nodes($Info, [int]$Slide, [string]$XPath) { return $Info.Xml[$Slide].SelectNodes($XPath, $Info.Ns[$Slide]).Count }
+
+Write-Host '[0] sample deck, native mode (default): editable shapes, table, groups'
+$o0 = Join-Path $work 'sample-native.pptx'
+$r = Invoke-Convert @('-Path', $sample, '-OutFile', $o0)
+Assert ($r.Code -eq 0) 'exit code 0'
+Assert ($r.Text -match 'RESULT: OK mode=native slides=4 shapes=\d+ tables=1 pictures=3 textboxes=\d+ warnings=0') 'RESULT line: 4 slides, 1 table, 3 pictures, no warnings'
+if (Test-Path -LiteralPath $o0) {
+    $p = Read-Pptx $o0
+    Assert ($p.Slides -eq 4 -and $p.Images -eq 3) '4 slide parts, only 3 picture files (no slide-sized pictures)'
+    Assert ((Count-Nodes $p 1 '//p:bg//a:gradFill') -eq 1 -and (Count-Nodes $p 1 '//p:pic') -eq 0) 'slide 1: gradient is the slide background format, not a picture'
+    Assert ((Count-Nodes $p 1 "//p:sp[p:spPr/a:prstGeom/@prst='roundRect'][p:txBody]") -eq 2) 'slide 1: the two tags are rounded shapes holding their text'
+    Assert ((Count-Nodes $p 3 '//p:graphicFrame//a:tbl') -eq 1 -and (Count-Nodes $p 3 '//a:tbl/a:tr') -eq 3 -and (Count-Nodes $p 3 '//a:tbl/a:tr[1]/a:tc') -eq 3) 'slide 3: a real 3x3 PowerPoint table'
+    Assert ((Count-Nodes $p 3 '//a:tbl/a:tr[1]/a:tc/a:tcPr/a:solidFill') -eq 3) 'slide 3: header cells keep their fill'
+    Assert ((Count-Nodes $p 3 '//p:spTree/p:grpSp') -eq 3) 'slide 3: each of the 3 cards is one group'
+    Assert ((Count-Nodes $p 3 '//p:grpSp//p:sp/p:spPr/a:effectLst/a:outerShdw') -ge 3) 'slide 3: card shadows are shape effects'
+    Assert ((Count-Nodes $p 3 '//p:pic') -eq 0) 'slide 3: no pictures at all'
+    Assert ($p.Texts[3] -match '16:9' -and $p.Texts[3] -match 'PowerPoint') 'slide 3: card and table text is real text'
+    Assert ((Count-Nodes $p 4 '//p:pic') -eq 3) 'slide 4: two check marks and the SVG are separate pictures'
+    Assert ((Count-Nodes $p 4 '//a:rPr/a:gradFill') -ge 1) 'slide 4: gradient text is text with a gradient fill'
+    Assert ($p.Texts[4] -notmatch 'SVG') 'slide 4: SVG text stays inside its picture'
+    Assert ((Count-Nodes $p 2 '//a:buChar') -eq 3 -and (Count-Nodes $p 2 '//a:buAutoNum') -eq 3) 'slide 2: bullets and numbers are native'
+    $ids = @($p.Xml[3].SelectNodes('//p:cNvPr', $p.Ns[3]) | ForEach-Object { $_.GetAttribute('id') })
+    Assert (@($ids | Sort-Object -Unique).Count -eq $ids.Count) 'slide 3: every object id is unique'
+} else { Assert $false 'output file exists' }
+
 Write-Host '[1] sample deck, hybrid mode'
 $o1 = Join-Path $work 'sample.pptx'
-$r = Invoke-Convert @('-Path', $sample, '-OutFile', $o1)
+$r = Invoke-Convert @('-Path', $sample, '-OutFile', $o1, '-Mode', 'hybrid')
 Assert ($r.Code -eq 0) 'exit code 0'
 Assert ($r.Text -match 'RESULT: OK mode=hybrid slides=4 textboxes=\d+ warnings=0') 'RESULT line: 4 slides, no warnings'
 if (Test-Path -LiteralPath $o1) {
@@ -92,6 +119,7 @@ Assert ($r.Code -eq 0 -and $r.Text -match 'slides=3') 'all 3 slides converted, i
 if (Test-Path -LiteralPath $o3) {
     $p = Read-Pptx $o3
     Assert ($p.Boxes[2] -eq 2 -and $p.Boxes[3] -eq 2) 'hidden slides have their 2 text boxes each'
+    Assert ((Count-Nodes $p 3 '//p:bg//a:solidFill') -eq 1) 'backdrop painted by an outer element becomes the slide background color'
     Assert ($p.Texts[1] -notmatch [char]0x25B6) 'navigation button outside the slide is not converted'
 }
 

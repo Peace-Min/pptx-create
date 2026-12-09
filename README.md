@@ -3,7 +3,7 @@
 슬라이드 형태의 HTML 시안을 PowerPoint(`.pptx`)로 바꾸는 Claude Code 스킬이다. 폐쇄망 PC에서 **설치 없이** 쓰도록 만들었다.
 
 - PC에 이미 있는 Edge(또는 Chrome)를 화면 없이 실행해 HTML을 그린다.
-- 슬라이드마다 **렌더링된 그림 배경 + 편집 가능한 텍스트 상자**로 옮긴다.
+- 결과물은 그림 한 장이 아니다. 카드와 상자는 **PowerPoint 도형**, 표는 **PowerPoint 표**, 글자는 **텍스트 상자**가 되고, 카드는 그룹으로 묶인다. PowerPoint에서 하나씩 선택해 옮기고 고칠 수 있다.
 - Windows PowerShell 5.1과 .NET Framework만 쓴다. Python, Node, Office, 인터넷이 필요 없다.
 
 ## 설치
@@ -62,11 +62,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\html-to-pptx\scripts\
 powershell -NoProfile -ExecutionPolicy Bypass -File skills\html-to-pptx\scripts\Convert-HtmlToPptx.ps1 -Path skills\html-to-pptx\assets\samples\sample-deck.html -OutFile "$env:TEMP\sample-deck.pptx"
 ```
 
-`RESULT: OK mode=hybrid slides=4`가 나오고 PowerPoint에서 4장이 열리면 정상이다.
+`RESULT: OK mode=native slides=4`가 나오고 PowerPoint에서 4장이 열리며, 3번 슬라이드의 카드와 표가 선택되고 움직이면 정상이다.
+
+## 변환 방식 세 가지
+
+| `-Mode` | 결과 | 쓸 때 |
+|---|---|---|
+| `native` (기본) | 도형, 표, 그룹, 텍스트 상자, 필요한 곳만 그림 개체 | 변환한 뒤 PowerPoint에서 계속 편집할 때 |
+| `hybrid` | 슬라이드 전체 배경 그림 + 글자만 텍스트 상자 | 모양이 HTML과 꼭 같아야 하고 글자만 고치면 될 때 |
+| `image` | 슬라이드 그림만 | 편집이 필요 없을 때 |
 
 ## 알아 둘 한계
 
-- **글자만 편집된다.** 도형, 표 선, 그림, 아이콘은 배경 그림의 일부다.
+- **`<svg>`, `<img>`, `::before`와 `::after` 장식은 그림 개체다.** 옮기고 지울 수 있지만 안의 글자는 못 고친다.
+- **옮겨지지 않는 CSS가 있다.** 회전, 원형 그라데이션, 안쪽 그림자, `clip-path`, 모서리마다 다른 둥글기다. 이때는 `-Mode hybrid`를 쓴다.
 - **문서형 HTML**(세로로 긴 보고서)은 그대로 넣으면 경고가 나온다. 1280x720 슬라이드로 다시 배치한 사본을 변환해야 한다.
 - **Microsoft PowerPoint에서 여는 시험은 아직 하지 않았다.** 개발 PC에서는 LibreOffice로만 확인했다.
 

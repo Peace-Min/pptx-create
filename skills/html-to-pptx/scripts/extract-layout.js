@@ -247,9 +247,15 @@
     if (node.nodeType !== 1) { return; }
     if (node.tagName === 'BR') { out.push({ br: true }); return; }
     if (isSkipped(node)) { return; }
-    if (cs(node).display === 'none') { return; }
+    if (this.skip && this.skip.indexOf(node) >= 0) { return; }   // lifted out as its own shape
+    var disp = cs(node).display;
+    if (disp === 'none') { return; }
+    // a block inside the collected content (table cells hold <p>, <div>, <li>) starts a new line
+    var block = !isInlineDisplay(disp) && disp.indexOf('inline') !== 0;
+    if (block && out.length && !out[out.length - 1].br) { out.push({ br: true }); }
     var kids = node.childNodes;
     for (var i = 0; i < kids.length; i++) { this.pieces(kids[i], out); }
+    if (block && out.length && !out[out.length - 1].br) { out.push({ br: true }); }
   };
 
   function decoration(pe, stop) {
@@ -309,6 +315,16 @@
         var deco = decoration(pe, container);
         var w = parseInt(st.fontWeight, 10);
         var va = st.verticalAlign;
+        var gradText = null;
+        if (this.native && hasClipText(pe)) {
+          // gradient-filled text: PowerPoint can fill text with the same gradient
+          var gr = pe.getBoundingClientRect();
+          gradText = parseGradient(st.backgroundImage, gr.width, gr.height, al);
+          if (!gradText && col.a < 0.02) {
+            var gb = rgba(st.backgroundColor);
+            if (gb.a > 0) { col = gb; }
+          }
+        }
         runs.push({
           t: t,
           sz: r2(px(st.fontSize) * this.scale),
@@ -322,6 +338,7 @@
           ls: st.letterSpacing === 'normal' ? 0 : r2(px(st.letterSpacing) * this.scale),
           va: va === 'super' ? 1 : (va === 'sub' ? -1 : 0)
         });
+        if (gradText) { runs[runs.length - 1].grad = gradText; }
         if (hiddenEls.indexOf(pe) < 0) { hiddenEls.push(pe); }
         if (/\S/.test(t) && textNodes.indexOf(pc.node) < 0) { textNodes.push(pc.node); }
         atStart = false;
@@ -333,7 +350,15 @@
     while (runs.length && runs[0].br) { runs.shift(); }
     var anyText = runs.some(function (r) { return !r.br && /\S/.test(r.t); });
     if (!anyText) { return; }
-    if (clip) { this.kept.clipText++; return; }   // gradient text stays in the picture
+    if (clip && !this.native) { this.kept.clipText++; return; }   // gradient text stays in the picture
+    if (this.native) {
+      // no picture to fall back on: text that paints with a transparent color gets a solid one
+      for (i = 0; i < runs.length; i++) {
+        if (!runs[i].br && runs[i].a < 0.02) { runs[i].c = '1F2937'; runs[i].a = 1; }
+      }
+      if (clip && !runs.some(function (r) { return r.grad; })) { this.kept.clipText++; }
+    }
+    if (this.runsOnly) { this.runsOut = runs; return; }
 
     // --- geometry from the real rendered lines
     // Measure the text nodes themselves, not their inline parents: an inline box with padding
@@ -467,6 +492,506 @@
         kept: ex.kept
       }
     };
+  }
+
+  // ---- native object tree --------------------------------------------------------------------
+  // Turns the slide into things PowerPoint can edit: shapes (fill, border, radius, shadow),
+  // real tables, text boxes, groups (a box and what is inside it), and pictures only for what
+  // has no shape equivalent (img, svg, canvas, image backgrounds, pseudo-elements).
+  var RASTER_TAGS = { IMG: 1, CANVAS: 1, VIDEO: 1, PICTURE: 1 };
+
+  function splitTop(str, sep) {
+    var out = [], depth = 0, cur = '';
+    for (var i = 0; i < str.length; i++) {
+      var ch = str.charAt(i);
+      if (ch === '(') { depth++; } else if (ch === ')') { depth--; }
+      if (ch === sep && depth === 0) { out.push(cur); cur = ''; } else { cur += ch; }
+    }
+    if (cur.trim().length) { out.push(cur); }
+    return out;
+  }
+
+  function sideBorder(st, side, alpha) {
+    var style = st['border' + side + 'Style'];
+    if (!style || style === 'none' || style === 'hidden') { return null; }
+    var w = px(st['border' + side + 'Width']);
+    if (w <= 0) { return null; }
+    var c = rgba(st['border' + side + 'Color']);
+    if (c.a <= 0) { return null; }
+    return { w: r2(w), c: c.hex, a: r2(c.a * alpha), d: style === 'dashed' ? 'dash' : (style === 'dotted' ? 'sysDot' : '') };
+  }
+
+  function parseShadow(str, alpha) {
+    if (!str || str === 'none') { return null; }
+    var parts = splitTop(str, ',');
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (/\binset\b/.test(p)) { continue; }
+      var m = /^((?:rgba?|hsla?|color|oklch|oklab|lab|lch)\([^)]*\)|#[0-9a-fA-F]+|[a-zA-Z]+)\s+(.*)$/.exec(p);
+      if (!m) { continue; }
+      var nums = m[2].match(/-?[\d.]+px/g);
+      if (!nums || nums.length < 2) { continue; }
+      var c = rgba(m[1]);
+      if (c.a <= 0) { continue; }
+      return { x: px(nums[0]), y: px(nums[1]), blur: nums.length > 2 ? px(nums[2]) : 0, c: c.hex, a: r2(c.a * alpha) };
+    }
+    return null;
+  }
+
+  // one plain linear-gradient with percentage stops -> PowerPoint gradient; anything else -> null
+  function parseGradient(str, w, h, alpha) {
+    if (!str || str.indexOf('linear-gradient(') !== 0) { return null; }
+    if (splitTop(str, ',').length > 1) { return null; }
+    var args = splitTop(str.substring(16, str.length - 1), ',');
+    if (args.length < 2) { return null; }
+    var angle = 180, first = args[0].trim();
+    if (/deg$/.test(first)) { angle = parseFloat(first); args.shift(); }
+    else if (/rad$/.test(first)) { angle = parseFloat(first) * 180 / Math.PI; args.shift(); }
+    else if (/turn$/.test(first)) { angle = parseFloat(first) * 360; args.shift(); }
+    else if (/^to\s/.test(first)) {
+      var sx = /right/.test(first) ? 1 : (/left/.test(first) ? -1 : 0);
+      var sy = /bottom/.test(first) ? 1 : (/top/.test(first) ? -1 : 0);
+      var dx = sx, dy = sy;
+      if (sx !== 0 && sy !== 0) { dx = sx * h; dy = sy * w; }
+      angle = Math.atan2(dx, -dy) * 180 / Math.PI;
+      args.shift();
+    }
+    if (isNaN(angle) || args.length < 2) { return null; }
+    var stops = [];
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i].trim();
+      if (/px|em|calc/.test(a.replace(/^[a-z]+\([^)]*\)/i, ''))) { return null; }
+      var m = /^(.*?)(?:\s+(-?[\d.]+)%)?$/.exec(a);
+      if (!m) { return null; }
+      var c = rgba(m[1].trim());
+      stops.push({ p: m[2] === undefined ? null : parseFloat(m[2]), c: c.hex, a: r2(c.a * alpha) });
+    }
+    if (stops[0].p === null) { stops[0].p = 0; }
+    if (stops[stops.length - 1].p === null) { stops[stops.length - 1].p = 100; }
+    for (i = 1; i < stops.length - 1; i++) {
+      if (stops[i].p === null) {
+        var j = i; while (stops[j].p === null) { j++; }
+        var from = stops[i - 1].p, step = (stops[j].p - from) / (j - i + 1);
+        for (var q = i; q < j; q++) { stops[q].p = from + step * (q - i + 1); }
+      }
+    }
+    for (i = 0; i < stops.length; i++) { stops[i].p = Math.max(0, Math.min(100, r2(stops[i].p))); }
+    return { ang: r2(((angle - 90) % 360 + 360) % 360), stops: stops };
+  }
+
+  function cornerRadius(st, w, h) {
+    var v = (st.borderTopLeftRadius || '0').split(' ')[0];
+    var r = v.indexOf('%') >= 0 ? parseFloat(v) / 100 * Math.min(w, h) : px(v);
+    return Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  }
+
+  function pseudoPaints(el) {
+    var list = ['::before', '::after'];
+    for (var i = 0; i < list.length; i++) {
+      var ps = window.getComputedStyle(el, list[i]);
+      if (!ps || !ps.content || ps.content === 'none' || ps.content === 'normal') { continue; }
+      if (ps.display === 'none') { continue; }
+      if (/^"[^"]+"$/.test(ps.content) || /^url\(/.test(ps.content)) { return true; }
+      if (rgba(ps.backgroundColor).a > 0 || (ps.backgroundImage && ps.backgroundImage !== 'none')) { return true; }
+      if (px(ps.borderTopWidth) + px(ps.borderRightWidth) + px(ps.borderBottomWidth) + px(ps.borderLeftWidth) > 0) { return true; }
+    }
+    return false;
+  }
+
+  function paintsBox(st) {
+    if (st.webkitBackgroundClip === 'text' || st.backgroundClip === 'text') { return false; }
+    if (rgba(st.backgroundColor).a > 0) { return true; }
+    if (st.backgroundImage && st.backgroundImage !== 'none') { return true; }
+    return !!(sideBorder(st, 'Top', 1) || sideBorder(st, 'Right', 1) || sideBorder(st, 'Bottom', 1) || sideBorder(st, 'Left', 1));
+  }
+
+  function Native(ex) {
+    this.ex = ex;
+    this.sr = ex.sr;
+    this.rasterBg = [];     // elements whose own background must be captured as a picture
+    this.pseudoKeep = [];   // elements whose ::before/::after must be captured as a picture
+    this.rasterEls = [];    // img / svg / canvas
+    this.pics = 0;
+  }
+
+  Native.prototype.rel = function (r) {
+    return { x: r2(r.left - this.sr.left), y: r2(r.top - this.sr.top), w: r2(r.width), h: r2(r.height) };
+  };
+
+  Native.prototype.pic = function (r) {
+    var p = this.rel(r);
+    p.k = 'pic';
+    this.pics++;
+    return p;
+  };
+
+  // shapes for one element's own box; returns [] when it paints nothing
+  Native.prototype.box = function (el, st, r) {
+    if (r.width < 0.5 || r.height < 0.5) { return []; }
+    if (st.webkitBackgroundClip === 'text' || st.backgroundClip === 'text') { return []; }   // paints the glyphs, not a box
+    var alpha = this.ex.alpha(el);
+    var img = st.backgroundImage;
+    var fill = null;
+    if (img && img !== 'none') {
+      var g = parseGradient(img, r.width, r.height, alpha);
+      if (!g) { this.rasterBg.push(el); return [this.pic(r)]; }
+      fill = { grad: g };
+    } else {
+      var bg = rgba(st.backgroundColor);
+      if (bg.a > 0) { fill = { c: bg.hex, a: r2(bg.a * alpha) }; }
+    }
+    var bT = sideBorder(st, 'Top', alpha), bR = sideBorder(st, 'Right', alpha);
+    var bB = sideBorder(st, 'Bottom', alpha), bL = sideBorder(st, 'Left', alpha);
+    var sides = [bT, bR, bB, bL], vis = sides.filter(function (b) { return b; });
+    if (!fill && !vis.length) { return []; }
+    var rad = cornerRadius(st, r.width, r.height);
+    var sh = fill ? parseShadow(st.boxShadow, alpha) : null;
+    var base = this.rel(r);
+    var same = function (a, b) { return a && b && a.w === b.w && a.c === b.c && a.a === b.a && a.d === b.d; };
+    var out = [];
+    if (!vis.length || (vis.length === 4 && same(bT, bR) && same(bT, bB) && same(bT, bL))) {
+      // PowerPoint centers a line on the edge, CSS draws it inside: pull the shape in by half
+      var half = bT ? bT.w / 2 : 0;
+      var s = { k: 's', whole: 1, x: r2(base.x + half), y: r2(base.y + half), w: r2(base.w - 2 * half), h: r2(base.h - 2 * half),
+        rad: r2(Math.max(0, rad - half)) };
+      if (fill) { s.fill = fill; }
+      if (bT) { s.ln = bT; }
+      if (sh) { s.sh = sh; }
+      return [s];
+    }
+    var oneColor = vis.every(function (b) { return b.c === vis[0].c && b.a === vis[0].a && !b.d; });
+    var wT = bT ? bT.w : 0, wR = bR ? bR.w : 0, wB = bB ? bB.w : 0, wL = bL ? bL.w : 0;
+    if (fill && !fill.grad && fill.a >= 0.99 && oneColor) {
+      // uneven borders of one color: border-colored shape underneath, fill-colored shape on top
+      var outer = { k: 's', x: base.x, y: base.y, w: base.w, h: base.h, rad: r2(rad), fill: { c: vis[0].c, a: vis[0].a } };
+      if (sh) { outer.sh = sh; }
+      var inner = { k: 's', x: r2(base.x + wL), y: r2(base.y + wT), w: r2(base.w - wL - wR), h: r2(base.h - wT - wB),
+        rad: r2(Math.max(0, rad - Math.max(wT, wR, wB, wL) / 2)), fill: fill };
+      return [outer, inner];
+    }
+    if (fill) {
+      var f = { k: 's', x: base.x, y: base.y, w: base.w, h: base.h, rad: r2(rad), fill: fill };
+      if (sh) { f.sh = sh; }
+      out.push(f);
+    }
+    if (bT) { out.push({ k: 's', x: base.x, y: base.y, w: base.w, h: bT.w, rad: 0, fill: { c: bT.c, a: bT.a } }); }
+    if (bB) { out.push({ k: 's', x: base.x, y: r2(base.y + base.h - bB.w), w: base.w, h: bB.w, rad: 0, fill: { c: bB.c, a: bB.a } }); }
+    if (bL) { out.push({ k: 's', x: base.x, y: base.y, w: bL.w, h: base.h, rad: 0, fill: { c: bL.c, a: bL.a } }); }
+    if (bR) { out.push({ k: 's', x: r2(base.x + base.w - bR.w), y: base.y, w: bR.w, h: base.h, rad: 0, fill: { c: bR.c, a: bR.a } }); }
+    return out;
+  };
+
+  // boxes of inline elements that sit inside running text (pills, badges, highlights)
+  Native.prototype.inlineBoxes = function (node, out) {
+    if (node.nodeType !== 1 || isSkipped(node)) { return; }
+    var st = cs(node);
+    if (st.display === 'none') { return; }
+    if (st.visibility !== 'hidden') {
+      var rects = node.getClientRects();
+      if (rects.length === 1) {
+        var b = this.box(node, st, rects[0]);
+        for (var i = 0; i < b.length; i++) { out.push(b[i]); }
+        if (pseudoPaints(node)) { this.pseudoKeep.push(node); out.push(this.pic(rects[0])); }
+      }
+    }
+    var kids = node.children;
+    for (var k = 0; k < kids.length; k++) { this.inlineBoxes(kids[k], out); }
+  };
+
+  // true when a run of inline nodes is nothing but boxes (pills, badges) and white space
+  function onlyBoxes(group) {
+    var any = false;
+    for (var i = 0; i < group.length; i++) {
+      var g = group[i];
+      if (g.nodeType === 3) { if (/\S/.test(g.nodeValue)) { return false; } continue; }
+      if (g.tagName === 'BR') { continue; }
+      if (!paintsBox(cs(g)) || g.getClientRects().length !== 1) { return false; }
+      any = true;
+    }
+    return any;
+  }
+
+  function hasTable(items) {
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].k === 'tbl') { return true; }
+      if (items[i].k === 'g' && hasTable(items[i].items)) { return true; }
+    }
+    return false;
+  }
+
+  Native.prototype.visit = function (el, out, isRoot) {
+    if (el.namespaceURI !== XHTML) {
+      if (el.tagName.toLowerCase() === 'svg') {
+        var rs = el.getBoundingClientRect();
+        if (rs.width > 0.5 && rs.height > 0.5 && cs(el).display !== 'none') { this.rasterEls.push(el); out.push(this.pic(rs)); }
+      }
+      return;
+    }
+    var st = cs(el);
+    if (st.display === 'none' || this.ex.alpha(el) < 0.02) { return; }
+    if (RASTER_TAGS[el.tagName]) {
+      var ri = el.getBoundingClientRect();
+      if (ri.width > 0.5 && ri.height > 0.5 && st.visibility !== 'hidden') { this.rasterEls.push(el); out.push(this.pic(ri)); }
+      return;
+    }
+    if (SKIP_TAGS[el.tagName]) { return; }
+    var visible = st.visibility !== 'hidden';
+    if (el.tagName === 'TABLE' && visible) {
+      var t = this.table(el, st);
+      if (t) {
+        if (el.caption) { this.visit(el.caption, out, false); }
+        out.push(t.item);
+        for (var te = 0; te < t.extras.length; te++) { out.push(t.extras[te]); }
+        return;
+      }
+    }
+    var own = [];
+    if (visible && !isRoot) { own = this.box(el, st, el.getBoundingClientRect()); }
+    if (visible && pseudoPaints(el)) {
+      this.pseudoKeep.push(el);
+      own.push(this.pic(el.getBoundingClientRect()));
+    }
+    var kids = [], group = [], first = true, self = this, ex = this.ex;
+    function flush() {
+      if (!group.length) { return; }
+      var gi;
+      if (onlyBoxes(group)) {
+        // each pill becomes its own shape with its own text, so it keeps its place
+        for (gi = 0; gi < group.length; gi++) {
+          if (group[gi].nodeType === 1 && group[gi].tagName !== 'BR') { self.visit(group[gi], kids, false); }
+        }
+        first = false; group = [];
+        return;
+      }
+      for (gi = 0; gi < group.length; gi++) { self.inlineBoxes(group[gi], kids); }
+      var keep = ex.items;
+      ex.items = kids;
+      ex.emit(el, group, first);
+      ex.items = keep;
+      first = false;
+      group = [];
+    }
+    var nodes = toArr(el.childNodes);
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType === 3) { group.push(n); continue; }
+      if (n.nodeType !== 1) { continue; }
+      if (n.tagName === 'BR') { group.push(n); continue; }
+      if (n.namespaceURI === XHTML && !RASTER_TAGS[n.tagName] && !isSkipped(n)) {
+        var d = cs(n).display;
+        if (d === 'none') { continue; }
+        if (isInlineDisplay(d) && inlineOnly(n) && !n.querySelector('img,svg,canvas,video,table')) { group.push(n); continue; }
+      }
+      flush();
+      this.visit(n, kids, false);
+    }
+    flush();
+
+    var i2;
+    if (own.length === 1 && own[0].k === 's' && own[0].whole && kids.length === 1 && !kids[0].k && !kids[0].bu) {
+      // a box that only holds one piece of text becomes one shape with text in it
+      var s = own[0], tx = kids[0];
+      tx.hc = Math.abs((tx.x + tx.w / 2) - (s.x + s.w / 2)) < 2.5 ? 1 : 0;
+      tx.vc = Math.abs((tx.y + tx.h / 2) - (s.y + s.h / 2)) < 2.5 ? 1 : 0;
+      s.text = tx;
+      out.push(s);
+    } else if (own.length && own.length + kids.length > 1 && !hasTable(kids) &&
+        own[0].w * own[0].h < 0.6 * this.sr.width * this.sr.height) {
+      // a box and what it holds move together; a slide-wide backdrop stays loose
+      out.push({ k: 'g', items: own.concat(kids) });
+    } else {
+      for (i2 = 0; i2 < own.length; i2++) { out.push(own[i2]); }
+      for (i2 = 0; i2 < kids.length; i2++) { out.push(kids[i2]); }
+    }
+  };
+
+  // <table> -> a real PowerPoint table
+  Native.prototype.table = function (tbl, tst) {
+    var rows = toArr(tbl.rows).filter(function (r) { return cs(r).display !== 'none' && r.cells.length; });
+    if (!rows.length) { return null; }
+    var tr = tbl.getBoundingClientRect();
+    if (tr.width < 1 || tr.height < 1) { return null; }
+    var occ = [], cells = [], nCols = 0, r, c, i;
+    for (r = 0; r < rows.length; r++) {
+      if (!occ[r]) { occ[r] = []; }
+      c = 0;
+      for (i = 0; i < rows[r].cells.length; i++) {
+        var cell = rows[r].cells[i];
+        if (cs(cell).display === 'none') { continue; }
+        while (occ[r][c]) { c++; }
+        var cspan = Math.max(1, cell.colSpan || 1), rspan = Math.max(1, Math.min(cell.rowSpan || 1, rows.length - r));
+        for (var rr = r; rr < r + rspan; rr++) {
+          if (!occ[rr]) { occ[rr] = []; }
+          for (var cc = c; cc < c + cspan; cc++) { occ[rr][cc] = { main: rr === r && cc === c, r0: r, c0: c, cs: cspan }; }
+        }
+        cells.push({ el: cell, r: r, c: c, rs: rspan, cs: cspan });
+        c += cspan;
+        nCols = Math.max(nCols, c);
+      }
+    }
+    // column and row edges from the rendered cells
+    var xs = [], ys = [];
+    xs[0] = tr.left; xs[nCols] = tr.right;
+    for (i = 0; i < cells.length; i++) {
+      var cr = cells[i].el.getBoundingClientRect();
+      cells[i].rect = cr;
+      if (xs[cells[i].c] === undefined) { xs[cells[i].c] = cr.left; }
+      if (xs[cells[i].c + cells[i].cs] === undefined) { xs[cells[i].c + cells[i].cs] = cr.right; }
+    }
+    for (i = 1; i < nCols; i++) {
+      if (xs[i] === undefined) {
+        var j = i; while (xs[j] === undefined) { j++; }
+        var stepX = (xs[j] - xs[i - 1]) / (j - i + 1);
+        for (var q = i; q < j; q++) { xs[q] = xs[i - 1] + stepX * (q - i + 1); }
+      }
+    }
+    for (r = 0; r < rows.length; r++) { ys[r] = rows[r].getBoundingClientRect().top; }
+    ys[0] = Math.min(ys[0], tr.top);
+    ys[rows.length] = Math.max(tr.bottom, rows[rows.length - 1].getBoundingClientRect().bottom);
+
+    var ex = this.ex, extras = [];
+    var byPos = {};
+    for (i = 0; i < cells.length; i++) {
+      var ce = cells[i], cel = ce.el, st = cs(cel), rowEl = cel.parentElement, rst = cs(rowEl);
+      var al = ex.alpha(cel);
+      var fill = null, chain = [st, rst, rowEl.parentElement ? cs(rowEl.parentElement) : null, tst];
+      for (var f = 0; f < chain.length && !fill; f++) {
+        if (!chain[f]) { continue; }
+        var bg = rgba(chain[f].backgroundColor);
+        if (bg.a > 0) { fill = { c: bg.hex, a: r2(bg.a * al) }; }
+      }
+      var skip = [];
+      this.cellLift(cel, extras, skip);
+      ex.skip = skip; ex.runsOnly = true; ex.runsOut = null;
+      ex.emit(cel, toArr(cel.childNodes), false);
+      ex.runsOnly = false; ex.skip = null;
+      var ta = st.textAlign, align = 'l';
+      if (ta === 'center' || ta === '-webkit-center') { align = 'ctr'; }
+      else if (ta === 'right' || ta === 'end' || ta === '-webkit-right') { align = 'r'; }
+      else if (ta === 'justify') { align = 'just'; }
+      var va = st.verticalAlign;
+      byPos[ce.r + ':' + ce.c] = {
+        cs: ce.cs, rs: ce.rs,
+        fill: fill,
+        bT: sideBorder(st, 'Top', al) || sideBorder(rst, 'Top', al),
+        bB: sideBorder(st, 'Bottom', al) || sideBorder(rst, 'Bottom', al),
+        bL: sideBorder(st, 'Left', al), bR: sideBorder(st, 'Right', al),
+        pad: [r2(px(st.paddingLeft)), r2(px(st.paddingTop)), r2(px(st.paddingRight)), r2(px(st.paddingBottom))],
+        anc: va === 'top' ? 't' : (va === 'bottom' ? 'b' : 'ctr'),
+        al: align,
+        lh: st.lineHeight === 'normal' ? 0 : r2(px(st.lineHeight)),
+        runs: ex.runsOut || []
+      };
+    }
+    var outRows = [];
+    for (r = 0; r < rows.length; r++) {
+      var rowCells = [];
+      for (c = 0; c < nCols; c++) {
+        var o = occ[r][c];
+        if (!o) { rowCells.push({ empty: 1 }); continue; }
+        if (o.main) { rowCells.push(byPos[r + ':' + c]); continue; }
+        rowCells.push({ hm: o.c0 !== c ? 1 : 0, vm: o.r0 !== r ? 1 : 0, gs: o.c0 === c ? o.cs : 0 });
+      }
+      outRows.push({ h: r2(ys[r + 1] - ys[r]), cells: rowCells });
+    }
+    var cols = [];
+    for (c = 0; c < nCols; c++) { cols.push(r2(Math.max(1, xs[c + 1] - xs[c]))); }
+    var item = this.rel({ left: xs[0], top: ys[0], width: xs[nCols] - xs[0], height: ys[rows.length] - ys[0] });
+    item.k = 'tbl'; item.cols = cols; item.rows = outRows;
+    return { item: item, extras: extras };
+  };
+
+  // Boxes and pictures inside a table cell (pills, badges, icons) cannot live in a PowerPoint
+  // cell: lift each out as its own object above the table, and keep its text out of the cell.
+  Native.prototype.cellLift = function (root, out, skip) {
+    var kids = root.children;
+    for (var i = 0; i < kids.length; i++) {
+      var el = kids[i];
+      if (el.namespaceURI !== XHTML) {
+        if (el.tagName.toLowerCase() === 'svg') { this.visit(el, out, false); }
+        continue;
+      }
+      var st = cs(el);
+      if (st.display === 'none') { continue; }
+      if (RASTER_TAGS[el.tagName]) { this.visit(el, out, false); continue; }
+      if (SKIP_TAGS[el.tagName]) { continue; }
+      if (st.visibility !== 'hidden' && (paintsBox(st) || pseudoPaints(el)) && el.getClientRects().length === 1) {
+        skip.push(el);
+        this.visit(el, out, false);
+        continue;
+      }
+      this.cellLift(el, out, skip);
+    }
+  };
+
+  // what paints behind the slide: its own background, else the nearest ancestor that has one
+  Native.prototype.background = function (slide) {
+    var el = slide;
+    while (el) {
+      var st = cs(el), r = slide.getBoundingClientRect();
+      var img = st.backgroundImage;
+      if (img && img !== 'none') {
+        var g = parseGradient(img, r.width, r.height, 1);
+        if (g && el === slide) { return { grad: g }; }
+        if (el === slide) { this.rasterBg.push(el); return { pic: this.pic(r) }; }
+      }
+      var bg = rgba(st.backgroundColor);
+      if (bg.a > 0) { return { c: bg.hex, a: r2(bg.a) }; }
+      el = el.parentElement;
+    }
+    return null;
+  };
+
+  function nativeTree(slide) {
+    var ex = new Extractor(slide);
+    ex.native = true;
+    var nv = new Native(ex);
+    var bg = nv.background(slide);
+    var items = [];
+    nv.visit(slide, items, true);
+    return { nv: nv, bg: bg, items: items, pics: nv.pics };
+  }
+
+  // Paint only what must become a picture; everything converted to native objects goes blank.
+  function rasterOnly(nv) {
+    var pins = [], rules = [], i, j;
+    var BG = ['background-color', 'background-image', 'background-size', 'background-position', 'background-repeat',
+      'background-clip', 'background-origin', 'background-attachment'];
+    for (i = 0; i < nv.rasterBg.length; i++) {
+      var st = cs(nv.rasterBg[i]);
+      for (j = 0; j < BG.length; j++) { pins.push([nv.rasterBg[i], BG[j], st.getPropertyValue(BG[j])]); }
+    }
+    for (i = 0; i < nv.rasterEls.length; i++) {
+      var rs = cs(nv.rasterEls[i]);
+      pins.push([nv.rasterEls[i], 'color', rs.color]);
+      pins.push([nv.rasterEls[i], 'visibility', 'visible']);
+    }
+    for (i = 0; i < nv.pseudoKeep.length; i++) {
+      var el = nv.pseudoKeep[i];
+      ['::before', '::after'].forEach(function (pseudo) {
+        var ps = window.getComputedStyle(el, pseudo);
+        if (!ps || !ps.content || ps.content === 'none' || ps.content === 'normal') { return; }
+        var id = 'k' + i + (pseudo === '::before' ? 'b' : 'a');
+        el.setAttribute('data-pptx-keep-' + id, '1');
+        rules.push('[data-pptx-keep-' + id + ']' + pseudo + '{color:' + ps.color + ' !important;' +
+          '-webkit-text-fill-color:' + (ps.webkitTextFillColor || ps.color) + ' !important;' +
+          'border-top-color:' + ps.borderTopColor + ' !important;border-right-color:' + ps.borderRightColor + ' !important;' +
+          'border-bottom-color:' + ps.borderBottomColor + ' !important;border-left-color:' + ps.borderLeftColor + ' !important;' +
+          'text-shadow:' + (ps.textShadow || 'none') + ' !important}');
+      });
+    }
+    for (i = 0; i < pins.length; i++) {
+      if (pins[i][2]) { pins[i][0].style.setProperty(pins[i][1], pins[i][2], 'important'); }
+    }
+    var css = 'html,body{background:transparent !important}' +
+      'html *:not(svg):not(svg *){background-color:transparent !important;background-image:none !important;' +
+      'border-color:transparent !important;box-shadow:none !important;color:transparent !important;' +
+      '-webkit-text-fill-color:transparent !important;text-shadow:none !important;outline-color:transparent !important;' +
+      'text-decoration-color:transparent !important;-webkit-text-stroke-color:transparent !important}' +
+      '::marker{color:transparent !important}';
+    var se = document.createElement('style');
+    se.textContent = css + '\n' + rules.join('\n');
+    document.head.appendChild(se);
   }
 
   // ---- screenshot preparation ---------------------------------------------------------------
@@ -609,7 +1134,15 @@
         for (var i = 0; i < found.list.length; i++) {
           var snap = snapshot(found.list);
           isolate(found.list, i);
-          res.slides.push(extract(found.list[i], i).data);
+          if (CFG.native) {
+            var tr = nativeTree(found.list[i]);
+            res.slides.push({
+              index: i, w: r2(tr.nv.sr.width), h: r2(tr.nv.sr.height), scale: r2(tr.nv.ex.scale),
+              bg: tr.bg, items: tr.items, pics: tr.pics, kept: tr.nv.ex.kept
+            });
+          } else {
+            res.slides.push(extract(found.list[i], i).data);
+          }
           restore(found.list, snap);
         }
       } else {
@@ -619,6 +1152,14 @@
           return finish(res);
         }
         isolate(found.list, idx);
+        if (CFG.native) {
+          // only what has no shape equivalent is painted; the caller crops it into pictures
+          var nt = nativeTree(found.list[idx]);
+          rasterOnly(nt.nv);
+          place(found.list[idx]);
+          res.shot = { index: idx, pics: nt.pics };
+          return finish(res);
+        }
         var one = extract(found.list[idx], idx);
         if (CFG.hideText) { hideText(one.ex.hidden); }
         place(found.list[idx]);
