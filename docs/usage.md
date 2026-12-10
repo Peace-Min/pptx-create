@@ -14,7 +14,7 @@
 플러그인으로 설치했으면 "이 내용으로 ppt 만들어줘"처럼 요청한다. 직접 부를 때는 다음과 같다.
 
 ```text
-/html-to-pptx:pptx-create C:\work\보고.md
+/pptx-create:pptx-create C:\work\보고.md
 ```
 
 저장소 폴더에서 Claude Code를 시작해 쓰는 경우에는 `/pptx-create`다.

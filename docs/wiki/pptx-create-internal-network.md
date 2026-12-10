@@ -12,7 +12,7 @@ Python, Node, 인터넷은 필요 없다. Edge는 HTML 변환기를 쓸 때만 �
 
 ## 1. 반입
 
-이 저장소 폴더를 통째로 반입한다. 예: `C:\tools\html-to-pptx`.
+이 저장소 폴더를 통째로 반입한다. 예: `C:\tools\pptx-create`.
 
 ## 2. 사전 확인
 
@@ -27,7 +27,7 @@ $ExecutionContext.SessionState.LanguageMode
 도구가 도는지 확인한다.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\html-to-pptx\skills\pptx-create\scripts\New-Pptx.ps1 -Path C:\tools\html-to-pptx\skills\pptx-create\assets\samples\sample-deck.md -OutFile "$env:TEMP\sample-deck.pptx"
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\pptx-create\scripts\New-Pptx.ps1 -Path C:\tools\pptx-create\skills\pptx-create\assets\samples\sample-deck.md -OutFile "$env:TEMP\sample-deck.pptx"
 ```
 
 마지막 줄이 `RESULT: OK slides=8 ... warnings=0`이면 된다. 만든 파일을 PowerPoint에서 열어 [QA 문서](pptx-create-qa.md)의 인수 점검을 한다.
@@ -39,8 +39,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\html-to-pptx\skills
 **로컬 마켓플레이스로 등록한다.**
 
 ```text
-/plugin marketplace add C:\tools\html-to-pptx
-/plugin install html-to-pptx@html-to-pptx
+/plugin marketplace add C:\tools\pptx-create
+/plugin install pptx-create@pptx-create
 /reload-plugins
 ```
 
@@ -58,7 +58,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\html-to-pptx\skills
 /pptx-create 이번 주 회의 내용을 5장짜리 ppt로 만들어줘. (내용 붙여 넣기)
 ```
 
-플러그인으로 설치했으면 `/html-to-pptx:pptx-create`다.
+플러그인으로 설치했으면 `/pptx-create:pptx-create`다.
 
 ## 모델이 하는 일
 

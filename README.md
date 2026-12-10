@@ -7,29 +7,29 @@
 - **브라우저가 필요 없다.** Windows PowerShell 5.1과 .NET Framework만 쓴다. Python, Node, Office, 인터넷도 필요 없다.
 - 슬라이드형 HTML을 이미 갖고 있으면 함께 든 HTML 변환기(`Convert-HtmlToPptx.ps1`)를 쓴다. 이 경로만 Edge 또는 Chrome이 필요하다.
 
-저장소와 플러그인 이름은 아직 `html-to-pptx`다. 스킬 이름은 `pptx-create`다.
+저장소, 마켓플레이스, 플러그인, 스킬 이름이 모두 `pptx-create`다. 2.0.0까지는 저장소와 플러그인 이름이 `html-to-pptx`였다. 그 이름으로 설치했으면 지우고 새 이름으로 다시 설치한다.
 
 ## 설치
 
 ### 1. 마켓플레이스로 설치 (GitHub에 접근할 수 있는 PC)
 
 ```text
-/plugin marketplace add Peace-Min/html-to-pptx
-/plugin install html-to-pptx@html-to-pptx
+/plugin marketplace add Peace-Min/pptx-create
+/plugin install pptx-create@pptx-create
 /reload-plugins
 ```
 
 설치 뒤에는 "이 내용으로 ppt 만들어줘"처럼 요청하면 모델이 스킬을 스스로 쓴다. 직접 부를 때는 다음과 같다.
 
 ```text
-/html-to-pptx:pptx-create 이번 분기 실적을 5장으로 정리해줘
+/pptx-create:pptx-create 이번 분기 실적을 5장으로 정리해줘
 ```
 
 갱신:
 
 ```text
-/plugin marketplace update html-to-pptx
-/plugin update html-to-pptx@html-to-pptx
+/plugin marketplace update pptx-create
+/plugin update pptx-create@pptx-create
 /reload-plugins
 ```
 
@@ -40,8 +40,8 @@
 - **로컬 마켓플레이스로 등록**: 반입한 폴더 경로를 그대로 준다.
 
   ```text
-  /plugin marketplace add C:\tools\html-to-pptx
-  /plugin install html-to-pptx@html-to-pptx
+  /plugin marketplace add C:\tools\pptx-create
+  /plugin install pptx-create@pptx-create
   /reload-plugins
   ```
 
