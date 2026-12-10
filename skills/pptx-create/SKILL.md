@@ -134,11 +134,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `taller than one slide` | 나눌 수 없는 덩어리가 넘친다 | 그 부분을 줄이거나 두 장으로 나눈다 |
 | `diagram box '...' still holds arrow text`, `holds a colon`, `holds a bracket` | 도식의 한 줄을 잘못 읽어 상자가 늘었다 | 그 줄을 `A -> B: 글자` 꼴로 고친다. 콜론 뒤에 한 칸 띄운다 |
 | `differ only in spaces or case`, `has no arrow` | 같은 상자를 다르게 쓰거나 이름에 오타가 있다 | 이름을 한 가지로 맞춘다 |
-| `runs over another box`, `covers a box` | 도식이 붐빈다 | 화살표 글자를 줄이거나 도식을 두 개로 나눈다 |
-| `sequence line was not understood`, `sends and receives nothing` | 시퀀스 줄의 문법 오류나 참여자 이름 오타 | `A -> B: 글자` 꼴로 고치고 이름을 맞춘다 |
-| `table row has N cells` | 칸 안의 `\|`를 칸 나눔으로 읽었거나 칸이 빠졌다 | 칸 안의 `\|`는 `\|`로 쓰고 빈 칸도 `\|`로 닫는다 |
-| `unpaired **` | 굵게 표시가 닫히지 않아 기호가 그대로 보인다 | 짝을 맞춘다 |
-| `the last ### card holds` | 카드 뒤에 쓴 목록이 마지막 카드에 붙었다 | 그 목록 앞에 `<!-- /cards -->`를 넣는다 |
+| `runs over another box`, `covers a box`, `drawn on top of each other`, `no free side` | 도식이 붐빈다 | 화살표 글자를 줄이거나 도식을 두 개로 나눈다 |
+| `does not start and end on its boxes`, `the diagram drew N boxes` | 도구가 그린 결과를 다시 검사해 찾은 도구 결함이다 | 사용자에게 알리고 덱 파일을 보고하게 한다 |
+| `sequence line was not understood`, `sends and receives nothing`, `was not declared with` | 시퀀스 줄의 문법 오류, 빠진 콜론, 참여자 이름 오타 | `A -> B: 글자` 꼴로 고치고 이름을 맞춘다 |
+| `table row has N cells` | 칸 안의 `\|`를 칸 나눔으로 읽었거나 칸이 빠졌다. 남는 칸은 마지막 칸에 이어 붙였다 | 칸 안의 `\|`는 `\|`로 쓰고 빈 칸도 `\|`로 닫는다 |
+| `unpaired **`, `unpaired *`, ``unpaired ` `` | 꾸밈 기호가 닫히지 않아 기호가 그대로 보인다 | 짝을 맞추거나 `\*`로 쓴다 |
+| `the last ### card holds`, `after the last ### card`, `after the ### cards` | 카드 뒤에 쓴 내용이 카드에 붙었거나 카드 아래로 빠졌다 | 카드에 넣을 것이 아니면 그 앞에 `<!-- /cards -->`를 넣는다 |
 | `only Mermaid flowchart, stateDiagram and sequenceDiagram` | 그릴 수 없는 Mermaid 종류다 | ` ```diagram `이나 표로 다시 쓴다 |
 
 **경고를 무시하고 끝내지 않는다.** 위 경고는 대부분 결과물이 깨졌다는 뜻이다. 고친 뒤 다시 실행해 `warnings=0`이나 그대로 둬도 되는 경고(`split into`, `picture not found`)만 남았을 때 끝낸다.

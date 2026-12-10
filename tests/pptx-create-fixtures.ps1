@@ -382,20 +382,67 @@ foreach ($c in $clean) {
     Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0') ("not reported: " + $c.n)
 }
 
-Write-Host '[6f] corpus: every deck in tests\corpus\pptx-create keeps the common rules'
-# A corpus deck may name the warnings it expects in a comment: <!-- expect-warn: regex -->
-foreach ($deckFile in (Get-ChildItem -LiteralPath (Join-Path $repo 'tests\corpus\pptx-create') -File | Where-Object { $_.Extension -in '.md', '.json' })) {
+Write-Host '[6f] corpus: every deck in tests\corpus\pptx-create (and below) keeps the common rules'
+# A corpus deck names the warnings it expects in comments: <!-- expect-warn: regex -->. Every
+# expected warning must appear, and no other. The review\ folder holds the decks of the outside
+# review: sloppy input that must be reported, and drawings that once came out wrong silently.
+$script:CorpusOut = @{}
+foreach ($deckFile in (Get-ChildItem -LiteralPath (Join-Path $repo 'tests\corpus\pptx-create') -File -Recurse | Where-Object { $_.Extension -in '.md', '.json' } | Sort-Object FullName)) {
     $o = Join-Path $work ($deckFile.BaseName + '-corpus.pptx')
     $r = Invoke-Tool @('-Path', $deckFile.FullName, '-OutFile', $o)
+    $script:CorpusOut[$deckFile.BaseName] = @{ r = $r; o = $o }
     $allow = @([regex]::Matches([IO.File]::ReadAllText($deckFile.FullName), '<!--\s*expect-warn:\s*(.+?)\s*-->') | ForEach-Object { $_.Groups[1].Value })
-    $bad = @(($r.Text -split "`n") | Where-Object { $_ -match '^WARN ' } | Where-Object { $line = $_; -not @($allow | Where-Object { $line -match $_ }).Count })
+    $warns = @(($r.Text -split "`n") | Where-Object { $_ -match '^WARN ' })
+    $bad = @($warns | Where-Object { $line = $_; -not @($allow | Where-Object { $line -match $_ }).Count })
+    $missing = @($allow | Where-Object { $rx = $_; -not @($warns | Where-Object { $_ -match $rx }).Count })
     foreach ($b in $bad) { Write-Host "    unexpected: $b" }
-    Assert ($r.Code -eq 0 -and $bad.Count -eq 0) "$($deckFile.Name): builds with no unexpected warning"
+    foreach ($m in $missing) { Write-Host "    expected but not reported: $m" }
+    Assert ($r.Code -eq 0 -and $bad.Count -eq 0 -and $missing.Count -eq 0) "$($deckFile.Name): reports exactly the warnings it expects"
     if (Test-Path -LiteralPath $o) {
         $p = Read-Pptx $o
-        Assert ((Test-IdsUnique $p) -and (Test-InsideSlide $p) -and (Test-NoOverlap $p)) "$($deckFile.Name): ids unique, everything inside the slide, nothing covers anything else"
+        # a deck that expects 'covers' warnings has labels that are known to overlap
+        $noOverlap = @($allow | Where-Object { $_ -match 'covers' }).Count -gt 0 -or (Test-NoOverlap $p)
+        Assert ((Test-IdsUnique $p) -and (Test-InsideSlide $p) -and $noOverlap) "$($deckFile.Name): ids unique, everything inside the slide, nothing covers anything else"
     }
 }
+
+Write-Host '[6h] outside review: each defect it found stays fixed'
+function Get-Corpus([string]$Name) { return $script:CorpusOut[$Name] }
+$c = Get-Corpus 'r10-back-edge-curve'
+Assert ($c.r.Text -match 'diagram\(5 nodes, 5 links\)' -and $c.r.Text -match 'warnings=0') 'C1: a long return arrow goes round the boxes in its way (the drawing check confirms its head is on the target)'
+if (Test-Path -LiteralPath $c.o) { $p = Read-Pptx $c.o; Assert ((Count-Nodes $p 1 '//p:sp/p:spPr/a:custGeom') -eq 1) 'C1: the return arrow is one curve' }
+$c = Get-Corpus 'd02-mermaid-state'
+if (Test-Path -LiteralPath $c.o) {
+    $p = Read-Pptx $c.o
+    $dots = @(); foreach ($n in $p.Xml.Keys) { foreach ($sp in $p.Xml[$n].SelectNodes("//p:sp[p:nvSpPr/p:cNvPr[starts-with(@name,'Start ') or starts-with(@name,'End ')]]", $p.Ns[$n])) { $off = $sp.SelectSingleNode('p:spPr/a:xfrm/a:off', $p.Ns[$n]); $dots += "$n|$($off.GetAttribute('x'))|$($off.GetAttribute('y'))" } }
+    Assert ($dots.Count -ge 2 -and @($dots | Select-Object -Unique).Count -eq $dots.Count) 'C2: start and end dots never share a spot'
+}
+$c = Get-Corpus 'r6-overlap-return'
+Assert ($c.r.Text -match 'warnings=0') 'I3: the two arrows between the same two states are drawn apart (the drawing check finds no arrows on top of each other)'
+$c = Get-Corpus 'r5-selfloop-tb'
+Assert ($c.r.Text -match 'warnings=0') 'I5: an arrow back to the same box goes round a free side'
+$c = Get-Corpus 'r2-arrow-typo'
+if (Test-Path -LiteralPath $c.o) { $p = Read-Pptx $c.o; Assert (-not ((Get-Texts $p 1) -match '(^|\s)[<>]($|\s)') -and $c.r.Text -match 'diagram\(4 nodes, 3 links\)') 'I2: ->> and <-- are arrows, not part of a box name' }
+$c = Get-Corpus 'r3-table-extra-cell'
+Assert ($c.r.Text -match 'table\(4x3\)') 'I6: a row with an extra cell keeps the table at the header width, and the label says so'
+$c = Get-Corpus 'r4-cards-paragraph'
+Assert ($c.r.Text -match 'cards\(2\) \+ text\(1\)') 'I4: the closing sentence after the cards is laid out below them'
+$c = Get-Corpus 'r7-cards-table'
+Assert ($c.r.Text -match 'cards\(2\) \+ table') 'M1: cards followed by a table stay cards, with the table below'
+$c = Get-Corpus 'r9-alt-branches'
+if (Test-Path -LiteralPath $c.o) { $p = Read-Pptx $c.o; Assert (@(((Get-Texts $p 1) -split '\|') | Where-Object { $_ -match '^\[' }).Count -ge 2) 'M3: each message in an alt branch starts with its condition' }
+$r = Invoke-Tool @('-Path', (Write-Deck 'num.md' "## X`n| team | ms |`n|---|---|`n| 1team | 100ms |`n| 2team | 85ms |`n"), '-OutFile', (Join-Path $work 'num.pptx'))
+if ($r.Code -eq 0) {
+    $p = Read-Pptx (Join-Path $work 'num.pptx')
+    $algn = @($p.Xml[1].SelectNodes('//a:tbl/a:tr[2]/a:tc/a:txBody/a:p/a:pPr', $p.Ns[1]) | ForEach-Object { $_.GetAttribute('algn') })
+    Assert ($algn.Count -eq 2 -and $algn[0] -ne 'r' -and $algn[1] -eq 'r') 'M5: 1team is a name (left), 100ms is an amount (right)'
+}
+$r = Invoke-Tool @('-Path', (Write-Deck 'as.md' "## X`n``````sequence`nparticipant Web server as W`nW -> W: tick`n``````"), '-Check')
+Assert ($r.Text -match 'sequence\(1 participants, 1 rows\)' -and $r.Text -match 'warnings=0') 'M6: participant Long name as Id is understood'
+$entry = [IO.File]::ReadAllText((Join-Path $repo '.claude\skills\pptx-create\SKILL.md'), [Text.Encoding]::UTF8)
+$canon = [IO.File]::ReadAllText((Join-Path $repo 'skills\pptx-create\SKILL.md'), [Text.Encoding]::UTF8)
+$d1 = [regex]::Match($entry, '(?m)^description: .*$').Value; $d2 = [regex]::Match($canon, '(?m)^description: .*$').Value
+Assert ($d1 -and $d1 -eq $d2) 'M8: the folder entrypoint has the same description as the plugin skill'
 
 Write-Host '[6g] documentation: every Markdown example in the skill builds without a warning'
 # the examples name a picture chart.png; give them one

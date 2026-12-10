@@ -1,12 +1,11 @@
 ---
 name: pptx-create
-description: Clone-time Claude Code entrypoint for creating an editable PowerPoint .pptx offline from anything - notes, brainstorming, conversation content, a document, or an existing .md file. Write a content-only Markdown deck file and run the bundled PowerShell tool; the tool does the layout and writes real PowerPoint structures (title and body placeholders, tables, cards, pictures, diagrams with glued connectors, state machines and sequence diagrams, speaker notes). No browser, Python, Node, Office or internet needed. Requires only Windows PowerShell 5.1+. A slide-style HTML file can also be converted with the bundled HTML converter (needs Edge or Chrome).
-when_to_use: Use whenever the user asks for a .pptx / PowerPoint file, slides, or a deck, whatever the input is, especially on an offline or air-gapped PC where python-pptx is not installed. Korean triggers - pptx 만들어줘, ppt 만들어줘, ppt로 뽑아줘, 이 내용으로 장표 만들어줘, 브레인스토밍한 걸 ppt로, 정리해서 슬라이드로, 이 md를 ppt로, html을 ppt로, 발표자료 만들어줘, 파워포인트로 변환.
+description: PowerPoint(.pptx) 파일을 만든다. 메모, 브레인스토밍 내용, 대화 내용, 문서, 이미 있는 .md 파일 어느 것이든 받아 편집 가능한 PPTX로 만든다. 내용만 적은 Markdown 덱 파일을 쓰면 도구가 배치를 정해 제목 틀, 글머리 목록, 표, 카드, 그림, 도식(상자와 화살표, 상태 전이도, 시퀀스), 발표자 노트가 든 PPTX를 만든다. 결과물은 그림이 아니라 PowerPoint에서 고칠 수 있는 개체다. 사용자가 "pptx 만들어줘", "ppt 만들어줘", "ppt로 뽑아줘", "이 내용으로 장표 만들어줘", "발표자료 만들어줘", "브레인스토밍한 걸 ppt로", "정리해서 슬라이드로", "이 md를 ppt로", "이 html을 ppt로" 같은 요청을 하면 반드시 이 스킬을 사용한다. python-pptx 같은 라이브러리가 없는 폐쇄망과 오프라인 환경에서도 만든다. Windows PowerShell 5.1만 있으면 되고 설치할 것이 없으며 브라우저도 필요 없다.
 ---
 
 # PPTX Create Entrypoint
 
-This is the Claude Code project-skill entrypoint that makes `/pptx-create` available immediately
+This is the Claude Code project-skill entrypoint (its description is kept word for word the same as the plugin skill's, so both trigger on the same requests) that makes `/pptx-create` available immediately
 after cloning this repository and starting Claude Code from the repo root.
 
 Before acting, read and follow the canonical skill contract at:
