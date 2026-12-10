@@ -108,7 +108,10 @@ function Add-DiagramNode($Dg, [string]$Token) {
     if (-not $t) { return $null }
     $id = $t; $label = $t
     $m = $script:NodeRx.Match($t)
-    if ($m.Success) { $id = $m.Groups['id'].Value.Trim(); $label = $m.Groups['lb'].Value.Trim(); if (-not $label) { $label = $id } }
+    if ($m.Success) {
+        $id = $m.Groups['id'].Value.Trim(); $label = $m.Groups['lb'].Value.Trim(); if (-not $label) { $label = $id }
+        if ($label -ne $id -and $id -notmatch '^[A-Za-z0-9_.\-]+$') { $Dg['subs'][$id] = $label.Trim('"'); $label = $id }
+    }
     $label = $label.Trim('"')
     if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = $label }
     elseif ($m.Success) { $Dg['nodes'][$id] = $label }
@@ -116,7 +119,7 @@ function Add-DiagramNode($Dg, [string]$Token) {
 }
 
 function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
-    $dg = @{ t = 'diagram'; dir = 'LR'; nodes = (New-Object System.Collections.Specialized.OrderedDictionary); edges = (New-List); line = $Line }
+    $dg = @{ t = 'diagram'; dir = 'LR'; nodes = (New-Object System.Collections.Specialized.OrderedDictionary); edges = (New-List); subs = @{}; line = $Line }
     foreach ($raw in $Lines) {
         $s = $raw.Trim()
         if (-not $s) { continue }
@@ -136,7 +139,13 @@ function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
         }
         $last = $s.Substring($pos)
         $tail = ''
-        if ($last -notmatch '[\[\(\{]' -and $last -match '^(.*?)\s*:\s+(.+)$') { $last = $Matches[1]; $tail = $Matches[2].Trim() }
+        $depth = 0
+        for ($ci = 0; $ci -lt $last.Length - 1; $ci++) {
+            $ch = $last[$ci]
+            if ($ch -eq '[' -or $ch -eq '(' -or $ch -eq '{') { $depth++ }
+            elseif ($ch -eq ']' -or $ch -eq ')' -or $ch -eq '}') { if ($depth -gt 0) { $depth-- } }
+            elseif ($ch -eq ':' -and $depth -eq 0 -and [char]::IsWhiteSpace($last[$ci + 1])) { $tail = $last.Substring($ci + 1).Trim(); $last = $last.Substring(0, $ci); break }
+        }
         [void]$tokens.Add($last)
         $prev = Add-DiagramNode $dg ([string]$tokens[0])
         for ($k = 0; $k -lt $arrows.Count; $k++) {
@@ -885,7 +894,14 @@ function Get-DiagramPlan($rg) {
         [void]$layers.Add($names)
     }
     $maxR = 1; foreach ($l in $layers) { if ($l.Count -gt $maxR) { $maxR = $l.Count } }
-    $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack }
+    # a chain of states whose last state returns to the first is a state machine: lay it out as a ring
+    $ring = $false
+    if ($ids.Count -ge 3 -and $ids.Count -le 8 -and $nL -eq $ids.Count) {
+        for ($i = 0; $i -lt $edges.Count; $i++) {
+            if ($script:DgBack.ContainsKey($i) -and $script:DgBack[$i] -eq 1 -and $layer[[string]$edges[$i]['a']] -eq ($nL - 1) -and $layer[[string]$edges[$i]['b']] -eq 0) { $ring = $true }
+        }
+    }
+    $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack; ring = $ring }
     if ($ids.Count -gt 24) { Add-Warning ([int]$rg['line']) "the diagram has $($ids.Count) nodes; boxes will be small. Split it into two diagrams." }
     return $rg['plan']
 }
@@ -915,6 +931,7 @@ function Get-RegionSize($rg, [double]$W, [double]$s) {
             $plan = Get-DiagramPlan $rg
             $n = $(if ($rg['dir'] -eq 'TB') { $plan['nL'] } else { $plan['maxR'] })
             $r = @{ min = [Math]::Max(90.0, $n * 46.0 * $s); want = [Math]::Max(160.0, $n * 104.0) }
+            if ($plan['ring']) { $r = $(if ($rg['nodes'].Count -gt 4) { @{ min = 300.0; want = 400.0 } } else { @{ min = 250.0; want = 340.0 } }) }
         }
     }
     $rg['_m'][$key] = $r
@@ -1214,77 +1231,195 @@ function Get-ImageXml($pl) {
         "<p:spPr>$(Get-Xfrm $x $y $w $h)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
 }
 
+# The point where the ray from the centre of a box toward (tx, ty) leaves the box.
+function Get-BoxPoint($bx, [double]$tx, [double]$ty) {
+    $ddx = $tx - $bx['cx']; $ddy = $ty - $bx['cy']
+    if ([Math]::Abs($ddx) -lt 0.01 -and [Math]::Abs($ddy) -lt 0.01) { return @($bx['cx'], ($bx['cy'] - $bx['h'] / 2)) }
+    $kx = $(if ([Math]::Abs($ddx) -gt 0.01) { ($bx['w'] / 2) / [Math]::Abs($ddx) } else { 1e9 })
+    $ky = $(if ([Math]::Abs($ddy) -gt 0.01) { ($bx['h'] / 2) / [Math]::Abs($ddy) } else { 1e9 })
+    $kk = [Math]::Min($kx, $ky)
+    return @(($bx['cx'] + $ddx * $kk), ($bx['cy'] + $ddy * $kk))
+}
+
+# A curved arrow as a freeform shape. Coords = x1,y1, cx,cy, x2,y2 (one control point)
+# or x1,y1, c1x,c1y, c2x,c2y, x2,y2 (two control points).
+function Get-CurveXml([double[]]$Coords, [string]$LnXml) {
+    $minX = 1e9; $minY = 1e9; $maxX = -1e9; $maxY = -1e9
+    for ($q = 0; $q -lt $Coords.Count; $q += 2) {
+        if ($Coords[$q] -lt $minX) { $minX = $Coords[$q] }
+        if ($Coords[$q] -gt $maxX) { $maxX = $Coords[$q] }
+        if ($Coords[$q + 1] -lt $minY) { $minY = $Coords[$q + 1] }
+        if ($Coords[$q + 1] -gt $maxY) { $maxY = $Coords[$q + 1] }
+    }
+    $bw = [Math]::Max(1.0, $maxX - $minX); $bh = [Math]::Max(1.0, $maxY - $minY)
+    $pp = New-List
+    for ($q = 0; $q -lt $Coords.Count; $q += 2) { [void]$pp.Add("<a:pt x=`"$(E ($Coords[$q] - $minX))`" y=`"$(E ($Coords[$q + 1] - $minY))`"/>") }
+    if ($Coords.Count -eq 6) { $seg = "<a:quadBezTo>$($pp[1])$($pp[2])</a:quadBezTo>" }
+    else { $seg = "<a:cubicBezTo>$($pp[1])$($pp[2])$($pp[3])</a:cubicBezTo>" }
+    $id = Next-Id; $script:Stat.shapes++
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Curve $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm $minX $minY $bw $bh)" +
+        "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=`"0`" t=`"0`" r=`"r`" b=`"b`"/><a:pathLst><a:path w=`"$(E $bw)`" h=`"$(E $bh)`" fill=`"none`"><a:moveTo>$($pp[0])</a:moveTo>$seg</a:path></a:pathLst></a:custGeom><a:noFill/>$LnXml</p:spPr></p:sp>"
+}
+
 function Get-DiagramXml($pl) {
     $rg = $pl['rg']; $plan = Get-DiagramPlan $rg
     $tb = ($rg['dir'] -eq 'TB')
+    $ring = [bool]$plan['ring']
     $nL = [int]$plan['nL']; $maxR = [int]$plan['maxR']
     $x0 = [double]$pl['x']; $y0 = [double]$pl['y']; $w = [double]$pl['w']; $h = [double]$pl['h']
-    if ($tb) { $cellW = $w / $maxR; $cellH = $h / $nL; $nw = [Math]::Min(220.0, $cellW * 0.72); $nh = [Math]::Min(60.0, $cellH * 0.56) }
+    if ($ring -and $rg['nodes'].Count -gt 4) { $nw = [Math]::Min(150.0, $w * 0.19); $nh = [Math]::Min(54.0, $h * 0.16) }
+    elseif ($ring) { $nw = [Math]::Min(170.0, $w * 0.22); $nh = [Math]::Min(62.0, $h * 0.2) }
+    elseif ($tb) { $cellW = $w / $maxR; $cellH = $h / $nL; $nw = [Math]::Min(220.0, $cellW * 0.72); $nh = [Math]::Min(60.0, $cellH * 0.56) }
     else { $cellW = $w / $nL; $cellH = $h / $maxR; $nw = [Math]::Min(200.0, $cellW * 0.66); $nh = [Math]::Min(68.0, $cellH * 0.64) }
     $sb = New-Object Text.StringBuilder
     $box = @{}
     $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 5)`" tIns=`"$(E 3)`" rIns=`"$(E 5)`" bIns=`"$(E 3)`" rtlCol=`"0`" anchor=`"ctr`"/>"
-    for ($L = 0; $L -lt $plan['layers'].Count; $L++) {
-        $names = $plan['layers'][$L]
-        for ($p = 0; $p -lt $names.Count; $p++) {
-            $id = [string]$names[$p]
-            if ($tb) { $cx = $x0 + ($w - $names.Count * $cellW) / 2 + $cellW * ($p + 0.5); $cy = $y0 + $cellH * ($L + 0.5) }
-            else { $cx = $x0 + $cellW * ($L + 0.5); $cy = $y0 + ($h - $names.Count * $cellH) / 2 + $cellH * ($p + 0.5) }
-            $label = [string]$rg['nodes'][$id]
-            $plain = Get-Plain $label
-            $sz = 14
-            while ($sz -gt 8 -and ((Measure-Lines $plain $sz ($nw - 12)) * (Get-LineHeight $sz)) -gt ($nh - 6)) { $sz-- }
-            $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $label $sz (Get-Solid '1F2937'))</a:p>"
-            [void]$sb.Append((Get-BoxXml 'Node' ($cx - $nw / 2) ($cy - $nh / 2) $nw $nh $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras))
-            $box[$id] = @{ sid = $script:LastId; x = $cx - $nw / 2; y = $cy - $nh / 2; w = $nw; h = $nh; cx = $cx; cy = $cy }
+    $spots = New-List      # each: id, centre x, centre y
+    if ($ring) {
+        # one closed loop: the states go round a ring, in the order of the loop
+        $chain = New-List
+        foreach ($names in $plan['layers']) { foreach ($nm in $names) { [void]$chain.Add([string]$nm) } }
+        $cnt = $chain.Count
+        $rx = [Math]::Max($nw * 0.7, [Math]::Min(210.0, $w / 2 - $nw / 2 - 150))
+        if ($cnt -gt 4) { $rx = [Math]::Max($nw * 0.9, [Math]::Min(260.0, $w / 2 - $nw / 2 - 110)) }
+        $ry = [Math]::Max($nh * 0.75, $h / 2 - $nh / 2 - 58)
+        $midX = $x0 + $w / 2; $midY = $y0 + $h / 2
+        for ($q = 0; $q -lt $cnt; $q++) {
+            if ($cnt -eq 4) {
+                $rad = (-135 + 90 * $q) * [Math]::PI / 180
+                [void]$spots.Add(@($chain[$q], ($midX + $rx * [Math]::Sign([Math]::Cos($rad))), ($midY + $ry * [Math]::Sign([Math]::Sin($rad)))))
+            } else {
+                $rad = (-90 + 360.0 * $q / $cnt) * [Math]::PI / 180
+                [void]$spots.Add(@($chain[$q], ($midX + $rx * [Math]::Cos($rad)), ($midY + $ry * [Math]::Sin($rad))))
+            }
+        }
+    } else {
+        for ($L = 0; $L -lt $plan['layers'].Count; $L++) {
+            $names = $plan['layers'][$L]
+            for ($p = 0; $p -lt $names.Count; $p++) {
+                if ($tb) { $cx = $x0 + ($w - $names.Count * $cellW) / 2 + $cellW * ($p + 0.5); $cy = $y0 + $cellH * ($L + 0.5) }
+                else { $cx = $x0 + $cellW * ($L + 0.5); $cy = $y0 + ($h - $names.Count * $cellH) / 2 + $cellH * ($p + 0.5) }
+                [void]$spots.Add(@([string]$names[$p], $cx, $cy))
+            }
+        }
+    }
+    foreach ($sp in $spots) {
+        $id = [string]$sp[0]; $cx = [double]$sp[1]; $cy = [double]$sp[2]
+        $label = [string]$rg['nodes'][$id]
+        $plain = Get-Plain $label
+        $sub = ''
+        if ($rg.ContainsKey('subs') -and $rg['subs'].ContainsKey($id)) { $sub = [string]$rg['subs'][$id] }
+        $avail = $nh - 6
+        if ($sub) { $avail -= (Get-LineHeight 10) }
+        $sz = 14
+        while ($sz -gt 8 -and ((Measure-Lines $plain $sz ($nw - 12)) * (Get-LineHeight $sz)) -gt $avail) { $sz-- }
+        $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $label $sz (Get-Solid '1F2937'))</a:p>"
+        if ($sub) { $paras += "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $sub 10 (Get-Solid '6B7280'))</a:p>" }
+        [void]$sb.Append((Get-BoxXml 'Node' ($cx - $nw / 2) ($cy - $nh / 2) $nw $nh $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras))
+        $box[$id] = @{ sid = $script:LastId; x = $cx - $nw / 2; y = $cy - $nh / 2; w = $nw; h = $nh; cx = $cx; cy = $cy }
+    }
+    $gx = 0.0; $gy = 0.0
+    foreach ($bx in $box.Values) { $gx += $bx['cx']; $gy += $bx['cy'] }
+    if ($box.Count -gt 0) { $gx /= $box.Count; $gy /= $box.Count }
+    $pt = {
+        param($bx, $site)
+        switch ($site) {
+            0 { return @(($bx['x'] + $bx['w'] / 2), $bx['y']) }
+            1 { return @($bx['x'], ($bx['y'] + $bx['h'] / 2)) }
+            2 { return @(($bx['x'] + $bx['w'] / 2), ($bx['y'] + $bx['h'])) }
+            default { return @(($bx['x'] + $bx['w']), ($bx['y'] + $bx['h'] / 2)) }
         }
     }
     $labels = New-Object Text.StringBuilder
     $edges = @($rg['edges'])
+    $seen = @{}
     for ($i = 0; $i -lt $edges.Count; $i++) {
         $e = $edges[$i]
-        if ($plan['back'].ContainsKey($i) -and $plan['back'][$i] -eq 2) { continue }
-        $a = $box[[string]$e['a']]; $b = $box[[string]$e['b']]
+        $ida = [string]$e['a']; $idb = [string]$e['b']
+        $a = $box[$ida]; $b = $box[$idb]
+        if ($null -eq $a -or $null -eq $b) { continue }
         $head = ''; $tail = ''
         if ($e['arrow'] -eq 'end') { $tail = 'triangle' } elseif ($e['arrow'] -eq 'both') { $head = 'triangle'; $tail = 'triangle' }
-        $la = [int]$plan['layer'][[string]$e['a']]; $lb = [int]$plan['layer'][[string]$e['b']]
-        if ($la -gt $lb) { $t = $a; $a = $b; $b = $t; $t = $head; $head = $tail; $tail = $t }
-        # connection sites of a rectangle: 0 top, 1 left, 2 bottom, 3 right
-        if ($la -ne $lb) {
-            if ($tb) { $s1 = 2; $s2 = 0 } else { $s1 = 3; $s2 = 1 }
-        } elseif ($tb) {
-            if ($a['cx'] -le $b['cx']) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 }
-        } else {
-            if ($a['cy'] -le $b['cy']) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 }
+        $lt = ''; $lw = 0.0; $lh = 0.0
+        if ($e['label']) {
+            $lt = Get-Plain ([string]$e['label'])
+            $lw = (Measure-Width $lt 11) + 16
         }
-        $pt = {
-            param($bx, $site)
-            switch ($site) {
-                0 { return @(($bx['x'] + $bx['w'] / 2), $bx['y']) }
-                1 { return @($bx['x'], ($bx['y'] + $bx['h'] / 2)) }
-                2 { return @(($bx['x'] + $bx['w'] / 2), ($bx['y'] + $bx['h'])) }
-                default { return @(($bx['x'] + $bx['w']), ($bx['y'] + $bx['h'] / 2)) }
+        $mode = 'line'; $dup = 0
+        if ($ida -eq $idb) { $mode = 'loop' }
+        else {
+            $pk = $(if ([string]::CompareOrdinal($ida, $idb) -lt 0) { "$ida|$idb" } else { "$idb|$ida" })
+            if ($seen.ContainsKey($pk)) { $dup = [int]$seen[$pk] }
+            $seen[$pk] = $dup + 1
+            if ($dup -gt 0) { $mode = 'curve' }
+        }
+        # a second arrow between the same two boxes, and a loop, get a wrapped label
+        if ($lt) {
+            $cap = $(if ($mode -eq 'line') { 180.0 } else { 124.0 })
+            if ($lw -gt $cap) { $lw = $cap }
+            $lh = (Measure-Lines $lt 11 ($lw - 8)) * (Get-LineHeight 11) + 4
+        }
+        $lcx = 0.0; $lcy = 0.0
+        if ($mode -eq 'line') {
+            $la = [int]$plan['layer'][$ida]; $lb = [int]$plan['layer'][$idb]
+            # connection sites of a rectangle: 0 top, 1 left, 2 bottom, 3 right
+            if ($ring) {
+                $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
+                if ([Math]::Abs($ddx) -ge [Math]::Abs($ddy)) { if ($ddx -ge 0) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 } }
+                else { if ($ddy -ge 0) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 } }
+            } else {
+                if ($la -gt $lb) { $t = $a; $a = $b; $b = $t; $t = $head; $head = $tail; $tail = $t }
+                if ($la -ne $lb) {
+                    if ($tb) { $s1 = 2; $s2 = 0 } else { $s1 = 3; $s2 = 1 }
+                } elseif ($tb) {
+                    if ($a['cx'] -le $b['cx']) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 }
+                } else {
+                    if ($a['cy'] -le $b['cy']) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 }
+                }
             }
+            $p1 = & $pt $a $s1; $p2 = & $pt $b $s2
+            $lcx = ($p1[0] + $p2[0]) / 2; $lcy = ($p1[1] + $p2[1]) / 2
         }
-        $p1 = & $pt $a $s1; $p2 = & $pt $b $s2
-        $flip = ''
-        if ($p2[0] -lt $p1[0] - 0.01) { $flip += ' flipH="1"' }
-        if ($p2[1] -lt $p1[1] - 0.01) { $flip += ' flipV="1"' }
         $ln = '<a:ln w="15875"><a:solidFill><a:srgbClr val="4B5563"/></a:solidFill>'
         if ($e['dashed']) { $ln += '<a:prstDash val="dash"/>' }
         if ($head) { $ln += "<a:headEnd type=`"$head`"/>" }
         if ($tail) { $ln += "<a:tailEnd type=`"$tail`"/>" }
         $ln += '</a:ln>'
-        $id = Next-Id; $script:Stat.connectors++
-        [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Connector $id`"/><p:cNvCxnSpPr><a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/><a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
-        [void]$sb.Append("<p:spPr>$(Get-Xfrm ([Math]::Min($p1[0], $p2[0])) ([Math]::Min($p1[1], $p2[1])) ([Math]::Abs($p2[0] - $p1[0])) ([Math]::Abs($p2[1] - $p1[1])) 'a:xfrm' $flip)<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom>$ln</p:spPr></p:cxnSp>")
-        if ($e['label']) {
-            $lt = Get-Plain ([string]$e['label'])
-            $lw = (Measure-Width $lt 11) + 12; $lh = (Get-LineHeight 11) + 4
-            $mx = ($p1[0] + $p2[0]) / 2; $my = ($p1[1] + $p2[1]) / 2
+        if ($mode -eq 'line') {
+            $flip = ''
+            if ($p2[0] -lt $p1[0] - 0.01) { $flip += ' flipH="1"' }
+            if ($p2[1] -lt $p1[1] - 0.01) { $flip += ' flipV="1"' }
+            $id = Next-Id; $script:Stat.connectors++
+            [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Connector $id`"/><p:cNvCxnSpPr><a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/><a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
+            [void]$sb.Append("<p:spPr>$(Get-Xfrm ([Math]::Min($p1[0], $p2[0])) ([Math]::Min($p1[1], $p2[1])) ([Math]::Abs($p2[0] - $p1[0])) ([Math]::Abs($p2[1] - $p1[1])) 'a:xfrm' $flip)<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom>$ln</p:spPr></p:cxnSp>")
+        } elseif ($mode -eq 'curve') {
+            # bows away from the middle of the diagram so it does not lie on the first arrow
+            $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
+            $len = [Math]::Sqrt($ddx * $ddx + $ddy * $ddy); if ($len -lt 1) { $len = 1 }
+            $ux = -$ddy / $len; $uy = $ddx / $len
+            $mcx = ($a['cx'] + $b['cx']) / 2; $mcy = ($a['cy'] + $b['cy']) / 2
+            if ((($mcx - $gx) * $ux + ($mcy - $gy) * $uy) -lt -0.01) { $ux = -$ux; $uy = -$uy }
+            if (($dup % 2) -eq 0) { $ux = -$ux; $uy = -$uy }
+            $half = [Math]::Abs($ux) * $a['w'] / 2 + [Math]::Abs($uy) * $a['h'] / 2
+            $rise = $half + 30 + 24 * [Math]::Floor(($dup - 1) / 2)
+            $qx = $mcx + $ux * (2 * $rise - $half); $qy = $mcy + $uy * (2 * $rise - $half)
+            $p1 = Get-BoxPoint $a $qx $qy; $p2 = Get-BoxPoint $b $qx $qy
+            [void]$sb.Append((Get-CurveXml @([double]$p1[0], [double]$p1[1], [double]$qx, [double]$qy, [double]$p2[0], [double]$p2[1]) $ln))
+            $topX = 0.25 * $p1[0] + 0.5 * $qx + 0.25 * $p2[0]; $topY = 0.25 * $p1[1] + 0.5 * $qy + 0.25 * $p2[1]
+            $lcx = $topX + $ux * ([Math]::Abs($ux) * $lw / 2 + [Math]::Abs($uy) * $lh / 2 + 2)
+            $lcy = $topY + $uy * ([Math]::Abs($ux) * $lw / 2 + [Math]::Abs($uy) * $lh / 2 + 2)
+        } else {
+            # an arrow from a box back to itself
+            $sgn = $(if ($a['cy'] -le $gy + 0.01) { -1 } else { 1 })
+            $ey = $a['cy'] + $sgn * $a['h'] / 2
+            $x1 = $a['cx'] - $a['w'] * 0.2; $x2 = $a['cx'] + $a['w'] * 0.2
+            [void]$sb.Append((Get-CurveXml @([double]$x1, [double]$ey, [double]($x1 - 16), [double]($ey + $sgn * 40), [double]($x2 + 16), [double]($ey + $sgn * 40), [double]$x2, [double]$ey) $ln))
+            $lcx = $a['cx']; $lcy = $ey + $sgn * (30 + $lh / 2 + 2)
+        }
+        if ($lt) {
             $lid = Next-Id; $script:Stat.shapes++
-            [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($mx - $lw / 2) ($my - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
-            [void]$labels.Append("<p:txBody><a:bodyPr wrap=`"none`" lIns=`"$(E 4)`" tIns=`"$(E 1)`" rIns=`"$(E 4)`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"ctr`"/><a:lstStyle/><a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml ([string]$e['label']) 11 (Get-Solid '4B5563'))</a:p></p:txBody></p:sp>")
+            [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($lcx - $lw / 2) ($lcy - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
+            [void]$labels.Append("<p:txBody><a:bodyPr wrap=`"square`" lIns=`"$(E 4)`" tIns=`"$(E 1)`" rIns=`"$(E 4)`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"ctr`"/><a:lstStyle/><a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml ([string]$e['label']) 11 (Get-Solid '4B5563'))</a:p></p:txBody></p:sp>")
         }
     }
     return $sb.ToString() + $labels.ToString()

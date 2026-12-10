@@ -161,7 +161,8 @@ if (Test-Path -LiteralPath $o1) {
     Assert ((Count-Nodes $p 6 "//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]") -eq 7) '7 cards'
     Assert ((Count-Nodes $p 7 '//p:pic') -eq 0 -and (Count-Nodes $p 7 "//a:prstDash[@val='dash']") -eq 2) 'missing pictures became 2 placeholder boxes'
     Assert ((Count-Nodes $p 9 "//a:latin[@typeface='Consolas']") -ge 5) 'the code block is monospaced, one paragraph per line'
-    Assert ((Count-Nodes $p 10 '//p:cxnSp') -eq 4 -and (Count-Nodes $p 11 '//p:cxnSp') -eq 4) 'both diagrams (top-down and Mermaid) have 4 connectors'
+    Assert ((Count-Nodes $p 10 '//p:cxnSp') -eq 3 -and (Count-Nodes $p 10 '//p:sp/p:spPr/a:custGeom') -eq 1) 'a return arrow between two joined boxes is a curve, not a line on top of the first arrow'
+    Assert ((Count-Nodes $p 11 '//p:cxnSp') -eq 3 -and (Count-Nodes $p 11 '//p:sp/p:spPr/a:custGeom') -eq 1) 'the Mermaid diagram has 3 connectors and 1 curved return arrow'
     Assert ((Count-Nodes $p 12 '//p:cxnSp') -eq 0) 'the unsupported Mermaid block stayed code'
     $bw = [long]$p.Xml[13].SelectSingleNode("$BODY1/p:spPr/a:xfrm/a:ext/@cx", $p.Ns[13]).Value
     $tx = [long]$p.Xml[13].SelectSingleNode('//p:graphicFrame/p:xfrm/a:off/@x', $p.Ns[13]).Value
@@ -265,6 +266,26 @@ $f = Write-Deck 'front.md' "---`ntitle: From front matter`nauthor: QA`n---`n`n##
 $o = Join-Path $work 'front.pptx'
 $r = Invoke-Tool @('-Path', $f, '-OutFile', $o)
 Assert ($r.Code -eq 0 -and (Read-Pptx $o).Slides -eq 2 -and (Get-Texts (Read-Pptx $o) 1) -match 'From front matter\|QA') 'a front-matter title becomes the cover slide'
+
+Write-Host '[6b] state machine: name[CODE] nodes, labels with parentheses, return arrows, a self loop'
+$o = Join-Path $work 'state.pptx'
+$r = Invoke-Tool @('-Path', (Join-Path $fx 'state.md'), '-OutFile', $o)
+Assert ($r.Code -eq 0 -and $r.Text -match 'diagram\(4 nodes, 7 links\)') '4 states and 7 transitions are read (no state is doubled)'
+if (Test-Path -LiteralPath $o) {
+    $p = Read-Pptx $o
+    Assert ((Count-Nodes $p 1 "//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]") -eq 4) '4 state boxes'
+    $nodeText = Get-Texts $p 1 "//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]//a:t"
+    Assert ($nodeText -match 'IDLE' -and $nodeText -match 'STOPPING' -and $nodeText -notmatch '[\[\]:]') 'the code in brackets is a second line in the box; no bracket or label text leaks into a box'
+    Assert ((Get-Texts $p 1) -match 'start\(\)' -and (Get-Texts $p 1) -match 'stop\(\)') 'a label that ends in parentheses stays a label'
+    Assert ((Count-Nodes $p 1 '//p:cxnSp') -eq 5) '5 first arrows are connectors attached to the boxes'
+    Assert ((Count-Nodes $p 1 '//p:sp/p:spPr/a:custGeom') -eq 2) 'the return arrow and the self loop are curves'
+    Assert ((Count-Nodes $p 1 "//a:prstDash[@val='dash']") -eq 2) 'dashed arrows stay dashed'
+    $xs = @($p.Xml[1].SelectNodes("//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]/p:spPr/a:xfrm/a:off/@x", $p.Ns[1]) | ForEach-Object { $_.Value } | Select-Object -Unique)
+    $ys = @($p.Xml[1].SelectNodes("//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]/p:spPr/a:xfrm/a:off/@y", $p.Ns[1]) | ForEach-Object { $_.Value } | Select-Object -Unique)
+    Assert ($xs.Count -eq 2 -and $ys.Count -eq 2) 'a closed loop of 4 states is laid out as a 2 x 2 ring'
+    Assert (Test-IdsUnique $p) 'shape ids are unique'
+    Assert (Test-InsideSlide $p) 'every object is inside the slide'
+}
 
 Write-Host '[7] failures end with RESULT: FAIL and the right exit code'
 $r = Invoke-Tool @('-Path', (Join-Path $work 'nope.md'))
