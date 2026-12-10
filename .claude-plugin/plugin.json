@@ -1,6 +1,6 @@
 {
   "name": "html-to-pptx",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Convert a slide-style HTML draft into a PowerPoint .pptx offline. Renders the HTML in the Edge/Chrome already on the PC (headless) and writes editable PowerPoint objects: shapes for boxes, real tables, groups and text boxes. Windows PowerShell 5.1 only: no Python, Node, Office or internet.",
   "author": {
     "name": "Peace-Min",
