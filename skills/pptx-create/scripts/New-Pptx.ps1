@@ -1,0 +1,1690 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Builds an editable PowerPoint file (.pptx) from a content-only deck file (.md or .json).
+
+.DESCRIPTION
+    The deck file says WHAT goes on each slide (title, lists, tables, cards, pictures, a
+    diagram, speaker notes). This tool decides WHERE it goes: it picks the layout, sizes the
+    text, and splits a slide that is too full. No browser, no Office, no install: only Windows
+    PowerShell 5.1 and the .NET Framework that ships with Windows.
+
+    The result uses real PowerPoint structures: a title placeholder, ONE body placeholder that
+    holds the whole list with bullet levels, real tables, shapes, connectors glued to the boxes
+    they join, embedded pictures and speaker notes.
+
+    Keep this file ASCII-only. Windows PowerShell 5.1 reads a script without a byte order mark
+    as ANSI, so any non-ASCII character here would break the script on a Korean PC.
+
+.PARAMETER Path     Deck file: .md / .markdown / .txt (Markdown deck) or .json (deck model).
+.PARAMETER OutFile  Target .pptx. Default: next to the deck file, same name.
+.PARAMETER Accent   Accent color as RRGGBB. Overrides "accent:" in the deck file.
+.PARAMETER Font     Font family. Overrides "font:" in the deck file. Default: Malgun Gothic.
+.PARAMETER Check    Report the slides and warnings without writing a file.
+
+.OUTPUTS
+    Exit code 0 and a last line "RESULT: OK ..." on success.
+    Exit code 3 bad input, 5 could not write, 1 unexpected; last line "RESULT: FAIL code=N".
+#>
+param(
+    [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+    [string]$OutFile,
+    [string]$Accent,
+    [string]$Font,
+    [switch]$Check
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+
+$script:Warnings = New-Object System.Collections.Generic.List[string]
+$script:PageNo = 0
+function Add-Warning([int]$Line, [string]$Text) {
+    $where = ''
+    if ($Line -gt 0) { $where += "line $Line " }
+    if ($script:PageNo -gt 0) { $where += "slide $($script:PageNo) " }
+    $msg = ($where.Trim() + ': ' + $Text).TrimStart(':', ' ')
+    $script:Warnings.Add($msg)
+    Write-Host "WARN $msg"
+}
+function Stop-Run([int]$Code, [string]$Text) {
+    Write-Host "ERROR: $Text"
+    Write-Host "RESULT: FAIL code=$Code"
+    exit $Code
+}
+trap {
+    $where = ''
+    if ($_.InvocationInfo) { $where = " (script line $($_.InvocationInfo.ScriptLineNumber))" }
+    Stop-Run 1 ("Unexpected failure: " + $_.Exception.Message + $where)
+}
+
+# ------------------------------------------------------------------------------------------
+# 1. input
+# ------------------------------------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Stop-Run 3 "Deck file not found: $Path" }
+$deckFile = (Resolve-Path -LiteralPath $Path).ProviderPath
+$deckDir = [IO.Path]::GetDirectoryName($deckFile)
+$ext = [IO.Path]::GetExtension($deckFile).ToLowerInvariant()
+if ($ext -match '^\.x?html?$') {
+    Stop-Run 3 "This is an HTML file. Use Convert-HtmlToPptx.ps1 for slide-style HTML, or rewrite the content as a Markdown deck."
+}
+if ($ext -notin @('.md', '.markdown', '.txt', '.json')) {
+    Stop-Run 3 "Unsupported deck file type '$ext' (expected .md or .json): $deckFile"
+}
+if (-not $OutFile) { $OutFile = [IO.Path]::ChangeExtension($deckFile, '.pptx') }
+$OutFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+if ([IO.Path]::GetExtension($OutFile) -ne '.pptx') { Stop-Run 3 "OutFile must end in .pptx: $OutFile" }
+$outDir = [IO.Path]::GetDirectoryName($OutFile)
+if (-not $Check -and -not (Test-Path -LiteralPath $outDir -PathType Container)) { Stop-Run 3 "Output folder does not exist: $outDir" }
+
+function Read-DeckText([string]$File) {
+    $bytes = [IO.File]::ReadAllBytes($File)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        return (New-Object Text.UTF8Encoding($false)).GetString($bytes, 3, $bytes.Length - 3)
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2) }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2) }
+    try { return (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes) }
+    catch {
+        Add-Warning 0 'the deck file is not UTF-8; it was read with the Windows ANSI code page. Save it as UTF-8 if characters look wrong.'
+        return [Text.Encoding]::Default.GetString($bytes)
+    }
+}
+
+function New-List { return , (New-Object System.Collections.ArrayList) }
+function New-Slide([int]$H, [string]$Title, [int]$Line) {
+    return @{ h = $H; title = $Title; line = $Line; blocks = (New-List); notes = (New-List); layout = ''; kind = '' }
+}
+
+# ------------------------------------------------------------------------------------------
+# 2. diagram source (arrow lines, or a Mermaid flowchart) -> nodes and edges
+# ------------------------------------------------------------------------------------------
+$script:ArrowRx = New-Object Text.RegularExpressions.Regex('\s*(?<ar><-+>|<=+>|-\.+->?|=+>|-+>|-{2,}|\u2192|\u2194)\s*(?:\|(?<lb>[^|]*)\|\s*)?')
+$script:NodeRx = New-Object Text.RegularExpressions.Regex('^\s*(?<id>[^\[\(\{]+?)\s*(?:\(\[|\[\(|\[\[|\(\(|\{\{|\[|\(|\{)\s*"?(?<lb>.*?)"?\s*(?:\]\)|\)\]|\]\]|\)\)|\}\}|\]|\)|\})\s*$')
+
+function Add-DiagramNode($Dg, [string]$Token) {
+    $t = $Token.Trim().TrimEnd(';').Trim()
+    if (-not $t) { return $null }
+    $id = $t; $label = $t
+    $m = $script:NodeRx.Match($t)
+    if ($m.Success) { $id = $m.Groups['id'].Value.Trim(); $label = $m.Groups['lb'].Value.Trim(); if (-not $label) { $label = $id } }
+    $label = $label.Trim('"')
+    if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = $label }
+    elseif ($m.Success) { $Dg['nodes'][$id] = $label }
+    return $id
+}
+
+function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
+    $dg = @{ t = 'diagram'; dir = 'LR'; nodes = (New-Object System.Collections.Specialized.OrderedDictionary); edges = (New-List); line = $Line }
+    foreach ($raw in $Lines) {
+        $s = $raw.Trim()
+        if (-not $s) { continue }
+        if ($s -match '^(%%|//|subgraph\b|end\s*;?$|classDef\b|class\b|style\b|linkStyle\b|click\b)') { continue }
+        if ($s -match '^(?:direction\s*[:=]?\s*|graph\s+|flowchart\s+)(LR|RL|TB|TD|BT)\b') {
+            $dg['dir'] = $(if ($Matches[1] -in @('LR', 'RL')) { 'LR' } else { 'TB' })
+            continue
+        }
+        if ($s -match '^(graph|flowchart)\s*;?$') { continue }
+        $ms = $script:ArrowRx.Matches($s)
+        if ($ms.Count -eq 0) { [void](Add-DiagramNode $dg $s); continue }
+        $tokens = New-List; $arrows = New-List; $pos = 0
+        foreach ($m in $ms) {
+            [void]$tokens.Add($s.Substring($pos, $m.Index - $pos))
+            [void]$arrows.Add($m)
+            $pos = $m.Index + $m.Length
+        }
+        $last = $s.Substring($pos)
+        $tail = ''
+        if ($last -notmatch '[\[\(\{]' -and $last -match '^(.*?)\s*:\s+(.+)$') { $last = $Matches[1]; $tail = $Matches[2].Trim() }
+        [void]$tokens.Add($last)
+        $prev = Add-DiagramNode $dg ([string]$tokens[0])
+        for ($k = 0; $k -lt $arrows.Count; $k++) {
+            $cur = Add-DiagramNode $dg ([string]$tokens[$k + 1])
+            if ($null -eq $prev -or $null -eq $cur) { $prev = $cur; continue }
+            $ar = $arrows[$k].Groups['ar'].Value
+            $lb = $arrows[$k].Groups['lb'].Value.Trim()
+            if (-not $lb -and $k -eq ($arrows.Count - 1)) { $lb = $tail }
+            $kind = 'end'
+            if ($ar -match '^<' -or $ar -eq [string][char]0x2194) { $kind = 'both' }
+            elseif ($ar -notmatch '>$' -and $ar -ne [string][char]0x2192) { $kind = 'none' }
+            [void]$dg['edges'].Add(@{ a = $prev; b = $cur; label = $lb; dashed = [bool]($ar -match '\.'); arrow = $kind })
+            $prev = $cur
+        }
+    }
+    return $dg
+}
+
+# ------------------------------------------------------------------------------------------
+# 3. Markdown deck -> deck model
+# ------------------------------------------------------------------------------------------
+$NOTE_RX = '^\s*(?:\*\*)?(?:speaker\s*notes?|notes?|\uBC1C\uD45C\uC790\s*\uB178\uD2B8|\uB178\uD2B8)(?:\*\*)?\s*[:\uFF1A]\s*(?:\*\*)?\s*(.*)$'
+$SEP_RX = '^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$'
+
+function Split-TableRow([string]$Line) {
+    $s = $Line.Trim()
+    if ($s.StartsWith('|')) { $s = $s.Substring(1) }
+    if ($s.EndsWith('|') -and -not $s.EndsWith('\|')) { $s = $s.Substring(0, $s.Length - 1) }
+    $cells = New-List
+    foreach ($c in [regex]::Split($s, '(?<!\\)\|')) { [void]$cells.Add($c.Trim().Replace('\|', '|')) }
+    return , $cells
+}
+
+function ConvertFrom-DeckMarkdown([string]$Text) {
+    $lines = [regex]::Split($Text, "\r\n|\n|\r")
+    $deck = @{ meta = @{}; slides = (New-List) }
+    $i = 0
+    if ($lines.Count -gt 0 -and $lines[0].Trim() -eq '---') {
+        $j = 1; $closed = $false
+        while ($j -lt $lines.Count -and $j -lt 60) { if ($lines[$j].Trim() -eq '---') { $closed = $true; break }; $j++ }
+        if ($closed) {
+            for ($k = 1; $k -lt $j; $k++) {
+                if ($lines[$k] -match '^\s*([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$') { $deck['meta'][$Matches[1].ToLower()] = $Matches[2].Trim('"', "'") }
+            }
+            $i = $j + 1
+        }
+    }
+    $cur = $null; $inNotes = $false; $lastPara = $null; $blank = $true
+    $indents = New-List; $deepWarned = $false; $inComment = $false; $pendingLayout = ''
+    for (; $i -lt $lines.Count; $i++) {
+        $ln = $i + 1
+        $line = $lines[$i].Replace("`t", '    ').TrimEnd()
+
+        if ($inComment) { if ($line -match '-->') { $inComment = $false }; continue }
+
+        # fenced block: code, or a diagram
+        if ($line -match '^\s*(`{3,}|~{3,})\s*([^\s`]*)') {
+            $fenceCh = $Matches[1].Substring(0, 1); $lang = $Matches[2].ToLower()
+            $body = New-List; $j = $i + 1; $closed = $false
+            while ($j -lt $lines.Count) {
+                if ($lines[$j] -match ('^\s*' + [regex]::Escape($fenceCh) + '{3,}\s*$')) { $closed = $true; break }
+                [void]$body.Add($lines[$j].Replace("`t", '    ').TrimEnd())
+                $j++
+            }
+            if (-not $closed) { Add-Warning $ln 'a code fence is never closed; everything after it was read as code. Add the closing ``` line.' }
+            $i = $j
+            if ($inNotes) { foreach ($b in $body) { [void]$cur['notes'].Add($b) }; continue }
+            if ($null -eq $cur) { $cur = New-Slide 2 '' $ln; [void]$deck['slides'].Add($cur) }
+            $isDiagram = ($lang -in @('diagram', 'flow', 'flowchart'))
+            if ($lang -eq 'mermaid') {
+                $first = ''
+                foreach ($b in $body) { if ($b.Trim()) { $first = $b.Trim(); break } }
+                if ($first -match '^(graph|flowchart)\b') { $isDiagram = $true }
+                else { Add-Warning $ln 'only Mermaid flowcharts (graph / flowchart) become a diagram; this block was kept as code.' }
+            }
+            if ($isDiagram) {
+                $dg = ConvertTo-Diagram ([string[]]@($body)) $ln
+                if ($dg['nodes'].Count -eq 0) { Add-Warning $ln 'the diagram block has no nodes; it was left out. Write lines like "A -> B".' }
+                else { [void]$cur['blocks'].Add($dg) }
+            } else {
+                while ($body.Count -gt 0 -and -not ([string]$body[$body.Count - 1]).Trim()) { $body.RemoveAt($body.Count - 1) }
+                if ($body.Count -gt 0) { [void]$cur['blocks'].Add(@{ t = 'code'; lines = $body; lang = $lang; line = $ln }) }
+            }
+            $lastPara = $null; $blank = $true; $indents.Clear()
+            continue
+        }
+
+        if (-not $line.Trim()) {
+            if ($inNotes -and $null -ne $cur) { [void]$cur['notes'].Add('') }
+            $blank = $true; $lastPara = $null
+            continue
+        }
+
+        if ($line -match '^\s*<!--(.*?)-->\s*$') {
+            $c = $Matches[1].Trim()
+            if ($c -match '^layout\s*[:=]\s*([\w-]+)') {
+                # written just above a heading, the directive belongs to the slide that heading starts
+                $want = $Matches[1].ToLower(); $j = $i + 1
+                while ($j -lt $lines.Count -and -not $lines[$j].Trim()) { $j++ }
+                if ($j -lt $lines.Count -and $lines[$j] -match '^#{1,2}\s') { $pendingLayout = $want } elseif ($null -ne $cur) { $cur['layout'] = $want }
+            }
+            elseif ($c -match '^notes?\s*:\s*(.+)$' -and $null -ne $cur) { [void]$cur['notes'].Add($Matches[1]) }
+            continue
+        }
+        if ($line -match '^\s*<!--' -and $line -notmatch '-->') { $inComment = $true; continue }
+
+        if ($line -match '^(#{1,6})\s+(.+?)\s*#*\s*$') {
+            $lvl = $Matches[1].Length; $txt = $Matches[2].Trim()
+            if ($lvl -le 2) {
+                $cur = New-Slide $lvl $txt $ln; [void]$deck['slides'].Add($cur)
+                if ($pendingLayout) { $cur['layout'] = $pendingLayout; $pendingLayout = '' }
+                $inNotes = $false; $lastPara = $null; $blank = $true; $indents.Clear()
+                continue
+            }
+            if (-not $inNotes) {
+                if ($null -eq $cur) { $cur = New-Slide 2 '' $ln; [void]$deck['slides'].Add($cur) }
+                if ($lvl -eq 3) { [void]$cur['blocks'].Add(@{ t = 'h3'; text = $txt; line = $ln }) }
+                else { [void]$cur['blocks'].Add(@{ t = 'para'; kind = 'h'; lvl = 0; text = $txt; line = $ln }) }
+                $lastPara = $null; $blank = $true; $indents.Clear()
+                continue
+            }
+        }
+
+        if ($line -match '^\s*([-*_])(\s*\1){2,}\s*$') {
+            $cur = $null; $inNotes = $false; $lastPara = $null; $blank = $true; $indents.Clear()
+            continue
+        }
+
+        if ($line -match $NOTE_RX) {
+            $rest = $Matches[1]
+            if ($null -eq $cur) { $cur = New-Slide 2 '' $ln; [void]$deck['slides'].Add($cur) }
+            $inNotes = $true
+            if ($rest.Trim()) { [void]$cur['notes'].Add($rest.Trim()) }
+            continue
+        }
+        if ($inNotes) { [void]$cur['notes'].Add($line.Trim()); continue }
+
+        if ($null -eq $cur) { $cur = New-Slide 2 '' $ln; [void]$deck['slides'].Add($cur) }
+
+        # table: a header row followed by |---|---|, or two or more rows that start and end with |
+        $isTable = $false
+        if ($line.Contains('|')) {
+            $next = $(if (($i + 1) -lt $lines.Count) { $lines[$i + 1] } else { '' })
+            if ($next -match $SEP_RX -and $next.Contains('-')) { $isTable = $true }
+            elseif ($line -match '^\s*\|.*\|\s*$' -and $next -match '^\s*\|.*\|\s*$') { $isTable = $true }
+        }
+        if ($isTable) {
+            $head = Split-TableRow $line
+            $align = New-List
+            $j = $i + 1
+            if ($lines[$j] -match $SEP_RX -and $lines[$j].Contains('-')) {
+                foreach ($c in (Split-TableRow $lines[$j])) {
+                    if ($c -match '^:-+:$') { [void]$align.Add('ctr') } elseif ($c -match '-+:$') { [void]$align.Add('r') } elseif ($c -match '^:-+') { [void]$align.Add('l') } else { [void]$align.Add('') }
+                }
+                $j++
+            }
+            $rows = New-List
+            while ($j -lt $lines.Count -and $lines[$j].Trim() -and $lines[$j].Contains('|')) {
+                if ($lines[$j] -notmatch $SEP_RX) { [void]$rows.Add((Split-TableRow $lines[$j])) }
+                $j++
+            }
+            $i = $j - 1
+            [void]$cur['blocks'].Add(@{ t = 'table'; head = $head; rows = $rows; align = $align; line = $ln })
+            $lastPara = $null; $blank = $true; $indents.Clear()
+            continue
+        }
+
+        # picture on its own line
+        $img = $null
+        if ($line -match '^\s*!\[(.*?)\]\(\s*<?([^)>]+?)>?(?:\s+"[^"]*")?\s*\)\s*(?:\{(.*?)\})?\s*$') {
+            $img = @{ t = 'image'; alt = $Matches[1]; path = $Matches[2].Trim(); width = 0; side = ''; line = $ln }
+            $attrs = $(if ($Matches.ContainsKey(3)) { $Matches[3] } else { '' })
+            foreach ($am in [regex]::Matches($attrs, '(\w+)\s*=\s*"?([^\s"}]+)"?')) {
+                $key = $am.Groups[1].Value.ToLower(); $val = $am.Groups[2].Value
+                if ($key -eq 'width' -and $val -match '^(\d+(?:\.\d+)?)') { $img['width'] = [double]$Matches[1] }
+                elseif ($key -eq 'side') { $img['side'] = $val.ToLower() }
+            }
+        } elseif ($line -match '^\s*<img\b[^>]*\bsrc\s*=\s*["'']([^"'']+)["''][^>]*>\s*$') {
+            $img = @{ t = 'image'; alt = ''; path = $Matches[1]; width = 0; side = ''; line = $ln }
+            if ($line -match '\balt\s*=\s*["'']([^"'']*)["'']') { $img['alt'] = $Matches[1] }
+        }
+        if ($null -ne $img) {
+            [void]$cur['blocks'].Add($img)
+            $lastPara = $null; $blank = $true; $indents.Clear()
+            continue
+        }
+
+        if ($line -match '^\s*>\s?(.*)$') {
+            $q = $Matches[1]
+            $lastB = $(if ($cur['blocks'].Count -gt 0) { $cur['blocks'][$cur['blocks'].Count - 1] } else { $null })
+            if ($null -ne $lastB -and $lastB['t'] -eq 'quote' -and -not $blank) { $lp = $lastB['paras'][$lastB['paras'].Count - 1]; $lp['text'] = ($lp['text'] + ' ' + $q.Trim()).Trim() }
+            elseif ($null -ne $lastB -and $lastB['t'] -eq 'quote') { [void]$lastB['paras'].Add(@{ kind = 'p'; lvl = 0; text = $q.Trim(); line = $ln }) }
+            else { $ps = New-List; [void]$ps.Add(@{ kind = 'p'; lvl = 0; text = $q.Trim(); line = $ln }); [void]$cur['blocks'].Add(@{ t = 'quote'; paras = $ps; line = $ln }) }
+            $lastPara = $null; $blank = $false; $indents.Clear()
+            continue
+        }
+
+        if ($line -match '^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$') {
+            $ind = $Matches[1].Length; $marker = $Matches[2]; $txt = $Matches[3].Trim()
+            while ($indents.Count -gt 0 -and [int]$indents[$indents.Count - 1] -gt $ind) { $indents.RemoveAt($indents.Count - 1) }
+            if ($indents.Count -eq 0 -or [int]$indents[$indents.Count - 1] -lt $ind) { [void]$indents.Add($ind) }
+            $lvl = $indents.Count - 1
+            if ($lvl -gt 2) {
+                $lvl = 2
+                if (-not $deepWarned) { Add-Warning $ln 'lists deeper than 3 levels were flattened to level 3.'; $deepWarned = $true }
+            }
+            if ($txt -match '^\[( |x|X)\]\s+(.*)$') { $txt = $(if ($Matches[1] -eq ' ') { [string][char]0x2610 } else { [string][char]0x2611 }) + ' ' + $Matches[2] }
+            $kind = $(if ($marker -match '^\d') { 'n' } else { 'b' })
+            $lastPara = @{ t = 'para'; kind = $kind; lvl = $lvl; text = $txt; line = $ln }
+            [void]$cur['blocks'].Add($lastPara)
+            $blank = $false
+            continue
+        }
+
+        $txt = $line.Trim()
+        if ($null -ne $lastPara -and -not $blank -and -not ([int]$cur['h'] -eq 1 -and $lastPara['kind'] -eq 'p')) { $lastPara['text'] = $lastPara['text'] + ' ' + $txt; continue }
+        $indents.Clear()
+        $lastPara = @{ t = 'para'; kind = 'p'; lvl = 0; text = $txt; line = $ln }
+        [void]$cur['blocks'].Add($lastPara)
+        $blank = $false
+    }
+    return $deck
+}
+
+# ------------------------------------------------------------------------------------------
+# 4. JSON deck -> the same deck model
+# ------------------------------------------------------------------------------------------
+function Get-Prop($Obj, [string[]]$Names) {
+    if ($null -eq $Obj -or $Obj -is [string] -or $Obj -is [ValueType]) { return $null }
+    foreach ($n in $Names) { $p = $Obj.PSObject.Properties[$n]; if ($null -ne $p -and $null -ne $p.Value) { return $p.Value } }
+    return $null
+}
+function Add-JsonItems($Slide, $Items, [int]$Lvl, [string]$Kind, [int]$Line) {
+    foreach ($it in @($Items)) {
+        if ($null -eq $it) { continue }
+        if ($it -is [string] -or $it -is [ValueType]) { [void]$Slide['blocks'].Add(@{ t = 'para'; kind = $Kind; lvl = [Math]::Min($Lvl, 2); text = [string]$it; line = $Line }); continue }
+        $lv = Get-Prop $it @('level')
+        $l2 = $(if ($null -ne $lv) { [int]$lv } else { $Lvl })
+        $k2 = $(if (Get-Prop $it @('ordered')) { 'n' } else { $Kind })
+        [void]$Slide['blocks'].Add(@{ t = 'para'; kind = $k2; lvl = [Math]::Min($l2, 2); text = [string](Get-Prop $it @('text', 'title')); line = $Line })
+        $kids = Get-Prop $it @('items', 'children')
+        if ($null -ne $kids) { Add-JsonItems $Slide $kids ($l2 + 1) $k2 $Line }
+    }
+}
+function Add-JsonBlock($Slide, $B, [int]$Line) {
+    if ($null -eq $B) { return }
+    if ($B -is [string]) { [void]$Slide['blocks'].Add(@{ t = 'para'; kind = 'p'; lvl = 0; text = $B; line = $Line }); return }
+    $type = ([string](Get-Prop $B @('type'))).ToLower()
+    switch -Regex ($type) {
+        '^(bullets|list|numbered|ordered)$' {
+            $kind = $(if ($type -in @('numbered', 'ordered') -or (Get-Prop $B @('ordered'))) { 'n' } else { 'b' })
+            Add-JsonItems $Slide (Get-Prop $B @('items')) 0 $kind $Line
+        }
+        '^(text|paragraph|p)$' {
+            foreach ($t in @(Get-Prop $B @('text', 'lines'))) { [void]$Slide['blocks'].Add(@{ t = 'para'; kind = 'p'; lvl = 0; text = [string]$t; line = $Line }) }
+        }
+        '^(heading|subheading)$' { [void]$Slide['blocks'].Add(@{ t = 'para'; kind = 'h'; lvl = 0; text = [string](Get-Prop $B @('text')); line = $Line }) }
+        '^table$' {
+            $head = New-List; foreach ($c in @(Get-Prop $B @('header', 'head', 'columns'))) { [void]$head.Add([string]$c) }
+            $rows = New-List
+            foreach ($r in @(Get-Prop $B @('rows'))) { $row = New-List; foreach ($c in @($r)) { [void]$row.Add([string]$c) }; [void]$rows.Add($row) }
+            $align = New-List
+            foreach ($a in @(Get-Prop $B @('align'))) { $v = ([string]$a).ToLower(); [void]$align.Add($(if ($v -match '^c') { 'ctr' } elseif ($v -match '^r') { 'r' } elseif ($v -match '^l') { 'l' } else { '' })) }
+            if ($head.Count -eq 0 -and $rows.Count -gt 0) { $head = $rows[0]; $rows.RemoveAt(0) }
+            [void]$Slide['blocks'].Add(@{ t = 'table'; head = $head; rows = $rows; align = $align; line = $Line })
+        }
+        '^(image|picture)$' {
+            $w = 0.0; $wv = [string](Get-Prop $B @('width'))
+            if ($wv -match '^(\d+(?:\.\d+)?)') { $w = [double]$Matches[1] }
+            [void]$Slide['blocks'].Add(@{ t = 'image'; alt = [string](Get-Prop $B @('alt', 'caption')); path = [string](Get-Prop $B @('path', 'src', 'file')); width = $w; side = ([string](Get-Prop $B @('side'))).ToLower(); line = $Line })
+        }
+        '^cards$' {
+            foreach ($c in @(Get-Prop $B @('cards', 'items'))) {
+                [void]$Slide['blocks'].Add(@{ t = 'h3'; text = [string](Get-Prop $c @('title')); line = $Line })
+                foreach ($t in @(Get-Prop $c @('text', 'body'))) { if ($null -ne $t) { [void]$Slide['blocks'].Add(@{ t = 'para'; kind = 'p'; lvl = 0; text = [string]$t; line = $Line }) } }
+                $its = Get-Prop $c @('bullets', 'items')
+                if ($null -ne $its) { Add-JsonItems $Slide $its 0 'b' $Line }
+            }
+        }
+        '^code$' {
+            $body = New-List
+            foreach ($t in @(Get-Prop $B @('text', 'code', 'lines'))) { foreach ($l in [regex]::Split([string]$t, "\r\n|\n|\r")) { [void]$body.Add($l) } }
+            [void]$Slide['blocks'].Add(@{ t = 'code'; lines = $body; lang = [string](Get-Prop $B @('lang')); line = $Line })
+        }
+        '^(quote|callout)$' {
+            $ps = New-List
+            foreach ($t in @(Get-Prop $B @('text', 'lines'))) { [void]$ps.Add(@{ kind = 'p'; lvl = 0; text = [string]$t; line = $Line }) }
+            [void]$Slide['blocks'].Add(@{ t = 'quote'; paras = $ps; line = $Line })
+        }
+        '^(diagram|flow|flowchart)$' {
+            $src = New-List
+            $d = [string](Get-Prop $B @('direction', 'dir'))
+            if ($d) { [void]$src.Add("direction: $d") }
+            foreach ($n in @(Get-Prop $B @('nodes'))) {
+                if ($null -eq $n) { continue }
+                if ($n -is [string]) { [void]$src.Add($n) } else { [void]$src.Add(([string](Get-Prop $n @('id'))) + '[' + ([string](Get-Prop $n @('label', 'text', 'id'))) + ']') }
+            }
+            foreach ($e in @(Get-Prop $B @('edges', 'links'))) {
+                if ($null -eq $e) { continue }
+                if ($e -is [string]) { [void]$src.Add($e); continue }
+                $st = ([string](Get-Prop $e @('style'))).ToLower(); $arw = ([string](Get-Prop $e @('arrow'))).ToLower()
+                $sym = $(if ($arw -eq 'both') { '<->' } elseif ($arw -eq 'none') { '---' } elseif ($st -match 'dash|dot' -or (Get-Prop $e @('dashed'))) { '-.->' } else { '-->' })
+                $lb = [string](Get-Prop $e @('label', 'text'))
+                [void]$src.Add(([string](Get-Prop $e @('from', 'source', 'a'))) + " $sym" + $(if ($lb) { "|$lb|" } else { '' }) + ' ' + ([string](Get-Prop $e @('to', 'target', 'b'))))
+            }
+            foreach ($l in @(Get-Prop $B @('text', 'lines'))) { foreach ($x in [regex]::Split([string]$l, "\r\n|\n|\r")) { [void]$src.Add($x) } }
+            $dg = ConvertTo-Diagram ([string[]]@($src)) $Line
+            if ($dg['nodes'].Count -gt 0) { [void]$Slide['blocks'].Add($dg) } else { Add-Warning $Line 'a diagram block has no nodes; it was left out.' }
+        }
+        default { Add-Warning $Line "unknown block type '$type' was skipped. Use bullets, text, table, image, cards, code, quote or diagram." }
+    }
+}
+function ConvertFrom-DeckJson([string]$Text) {
+    $o = $null
+    try { $o = $Text | ConvertFrom-Json } catch { Stop-Run 3 ("The JSON deck could not be read: " + $_.Exception.Message) }
+    $deck = @{ meta = @{}; slides = (New-List) }
+    $meta = Get-Prop $o @('meta')
+    if ($null -ne $meta) { foreach ($p in $meta.PSObject.Properties) { $deck['meta'][$p.Name.ToLower()] = [string]$p.Value } }
+    foreach ($k in @('accent', 'font', 'title', 'subtitle', 'author', 'date')) { $v = Get-Prop $o @($k); if ($null -ne $v -and $v -is [string]) { $deck['meta'][$k] = $v } }
+    $slides = Get-Prop $o @('slides')
+    if ($null -eq $slides -and $o -is [array]) { $slides = $o }
+    $n = 0
+    foreach ($s in @($slides)) {
+        $n++
+        if ($null -eq $s) { continue }
+        $type = ([string](Get-Prop $s @('type', 'kind'))).ToLower()
+        $sl = New-Slide $(if ($type -in @('title', 'cover', 'section')) { 1 } else { 2 }) ([string](Get-Prop $s @('title'))) $n
+        if ($type -in @('title', 'cover')) { $sl['kind'] = 'title' } elseif ($type -eq 'section') { $sl['kind'] = 'section' } elseif ($type) { $sl['kind'] = 'content' }
+        foreach ($t in @(Get-Prop $s @('subtitle'))) { if ($null -ne $t) { [void]$sl['blocks'].Add(@{ t = 'para'; kind = 'p'; lvl = 0; text = [string]$t; line = $n }) } }
+        $sl['layout'] = ([string](Get-Prop $s @('layout'))).ToLower()
+        foreach ($t in @(Get-Prop $s @('notes'))) { if ($null -ne $t) { foreach ($l in [regex]::Split([string]$t, "\r\n|\n|\r")) { [void]$sl['notes'].Add($l) } } }
+        foreach ($b in @(Get-Prop $s @('blocks', 'content'))) { Add-JsonBlock $sl $b $n }
+        [void]$deck['slides'].Add($sl)
+    }
+    return $deck
+}
+
+$deckText = Read-DeckText $deckFile
+$deck = $(if ($ext -eq '.json') { ConvertFrom-DeckJson $deckText } else { ConvertFrom-DeckMarkdown $deckText })
+
+# a title given only in the front matter becomes the cover slide
+if ($deck['meta'].ContainsKey('title') -and $deck['meta']['title'] -and ($deck['slides'].Count -eq 0 -or [int]$deck['slides'][0]['h'] -ne 1)) {
+    $cover = New-Slide 1 ([string]$deck['meta']['title']) 1
+    foreach ($k in @('subtitle', 'author', 'date')) {
+        if ($deck['meta'].ContainsKey($k) -and $deck['meta'][$k]) { [void]$cover['blocks'].Add(@{ t = 'para'; kind = 'p'; lvl = 0; text = [string]$deck['meta'][$k]; line = 1 }) }
+    }
+    $deck['slides'].Insert(0, $cover)
+}
+if ($deck['slides'].Count -eq 0) { Stop-Run 3 "The deck file has no content. Start a slide with a '## Title' line." }
+
+if (-not $Accent -and $deck['meta'].ContainsKey('accent')) { $Accent = [string]$deck['meta']['accent'] }
+if (-not $Accent) { $Accent = '2563EB' }
+$Accent = $Accent.Trim().TrimStart('#').ToUpperInvariant()
+if ($Accent -notmatch '^[0-9A-F]{6}$') { Add-Warning 0 "accent '$Accent' is not a RRGGBB color; the default blue was used."; $Accent = '2563EB' }
+if (-not $Font -and $deck['meta'].ContainsKey('font')) { $Font = [string]$deck['meta']['font'] }
+if (-not $Font) { $Font = 'Malgun Gothic' }
+
+# ------------------------------------------------------------------------------------------
+# 5. text: inline markup, measuring
+# ------------------------------------------------------------------------------------------
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName WindowsBase
+
+$script:InlineRx = New-Object Text.RegularExpressions.Regex((
+        '(?<br><br\s*/?>)' +
+        '|(?<ct>`+)(?<code>.+?)\k<ct>' +
+        '|!\[(?<alt>[^\]]*)\]\([^)]*\)' +
+        '|\[(?<lt>[^\]]+)\]\(\s*<?(?<lu>[^)\s>]+)>?(?:\s+"[^"]*")?\s*\)' +
+        '|<(?<au>https?://[^>\s]+)>' +
+        '|(?<url>https?://[^\s<>)\]]+)' +
+        '|\*\*(?=\S)(?<b>.+?)(?<=\S)\*\*' +
+        '|(?<!\w)__(?=\S)(?<b2>.+?)(?<=\S)__(?!\w)' +
+        '|~~(?=\S)(?<s>.+?)(?<=\S)~~' +
+        '|(?<!\*)\*(?=[^\s*])(?<i>.+?)(?<=[^\s*])\*(?!\*)' +
+        '|(?<!\w)_(?=[^\s_])(?<i2>.+?)(?<=[^\s_])_(?!\w)' +
+        '|\\(?<esc>[\\`*_{}\[\]()#+\-.!|~>])'), [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$TAG_RX = '</?(span|div|b|i|u|em|strong|font|sub|sup|p|center|small|mark|kbd|a|code|s|del|ins)\b[^<>]*>'
+
+function Add-Run($Out, [string]$T, $St) {
+    $T = [regex]::Replace($T, $TAG_RX, '', 'IgnoreCase')
+    if ($T.Contains('&')) { $T = [System.Net.WebUtility]::HtmlDecode($T) }
+    if ($T.Length -eq 0) { return }
+    $r = $St.Clone(); $r['t'] = $T
+    [void]$Out.Add($r)
+}
+function Add-Runs($Out, [string]$Text, $St) {
+    $pos = 0
+    foreach ($m in $script:InlineRx.Matches($Text)) {
+        if ($m.Index -gt $pos) { Add-Run $Out $Text.Substring($pos, $m.Index - $pos) $St }
+        $g = $m.Groups
+        if ($g['br'].Success) { [void]$Out.Add(@{ br = 1 }) }
+        elseif ($g['code'].Success) { $s2 = $St.Clone(); $s2['code'] = 1; $r = $s2.Clone(); $r['t'] = $g['code'].Value; [void]$Out.Add($r) }
+        elseif ($g['alt'].Success) { Add-Run $Out $g['alt'].Value $St }
+        elseif ($g['lt'].Success) { $s2 = $St.Clone(); $s2['href'] = $g['lu'].Value; Add-Runs $Out $g['lt'].Value $s2 }
+        elseif ($g['au'].Success) { $s2 = $St.Clone(); $s2['href'] = $g['au'].Value; Add-Run $Out $g['au'].Value $s2 }
+        elseif ($g['url'].Success) { $u = $g['url'].Value.TrimEnd('.', ','); $s2 = $St.Clone(); $s2['href'] = $u; Add-Run $Out $u $s2; if ($u.Length -lt $g['url'].Value.Length) { Add-Run $Out $g['url'].Value.Substring($u.Length) $St } }
+        elseif ($g['b'].Success) { $s2 = $St.Clone(); $s2['b'] = 1; Add-Runs $Out $g['b'].Value $s2 }
+        elseif ($g['b2'].Success) { $s2 = $St.Clone(); $s2['b'] = 1; Add-Runs $Out $g['b2'].Value $s2 }
+        elseif ($g['s'].Success) { $s2 = $St.Clone(); $s2['s'] = 1; Add-Runs $Out $g['s'].Value $s2 }
+        elseif ($g['i'].Success) { $s2 = $St.Clone(); $s2['i'] = 1; Add-Runs $Out $g['i'].Value $s2 }
+        elseif ($g['i2'].Success) { $s2 = $St.Clone(); $s2['i'] = 1; Add-Runs $Out $g['i2'].Value $s2 }
+        elseif ($g['esc'].Success) { Add-Run $Out $g['esc'].Value $St }
+        $pos = $m.Index + $m.Length
+    }
+    if ($pos -lt $Text.Length) { Add-Run $Out $Text.Substring($pos) $St }
+}
+$script:RunCache = @{}
+function Get-Runs([string]$Text) {
+    if ($null -eq $Text) { $Text = '' }
+    if ($script:RunCache.ContainsKey($Text)) { return , $script:RunCache[$Text] }
+    $out = New-List
+    Add-Runs $out $Text @{}
+    $script:RunCache[$Text] = $out
+    return , $out
+}
+function Get-Plain([string]$Text) {
+    $sb = New-Object Text.StringBuilder
+    foreach ($r in (Get-Runs $Text)) { if ($r.ContainsKey('br')) { [void]$sb.Append("`n") } else { [void]$sb.Append([string]$r['t']) } }
+    return $sb.ToString()
+}
+
+$script:Bmp = New-Object System.Drawing.Bitmap(1, 1)
+$script:Gfx = [System.Drawing.Graphics]::FromImage($script:Bmp)
+$script:Gfx.PageUnit = [System.Drawing.GraphicsUnit]::Point
+$script:Fmt = [System.Drawing.StringFormat]::GenericTypographic
+$script:Fonts = @{}
+function Get-GdiFont([double]$Sz, [bool]$Bold, [string]$Face) {
+    $key = "$Face|$Sz|$Bold"
+    if (-not $script:Fonts.ContainsKey($key)) {
+        $style = $(if ($Bold) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular })
+        $script:Fonts[$key] = New-Object System.Drawing.Font($Face, [single]$Sz, $style, [System.Drawing.GraphicsUnit]::Point)
+    }
+    return $script:Fonts[$key]
+}
+function Get-LineHeight([double]$Sz, [string]$Face = $Font) { return [double](Get-GdiFont $Sz $false $Face).GetHeight($script:Gfx) }
+function Measure-Width([string]$Text, [double]$Sz, [bool]$Bold = $false, [string]$Face = $Font) {
+    if (-not $Text) { return 0.0 }
+    $f = Get-GdiFont $Sz $Bold $Face
+    $max = 0.0
+    foreach ($seg in $Text.Split("`n")) {
+        $w = [double]$script:Gfx.MeasureString($seg, $f, 100000, $script:Fmt).Width
+        if ($w -gt $max) { $max = $w }
+    }
+    return $max * 1.04
+}
+# Lines a text needs in a box of the given width. The width is cut by 6 percent because
+# PowerPoint breaks lines a little earlier than GDI+ does.
+function Measure-Lines([string]$Text, [double]$Sz, [double]$Width, [bool]$Bold = $false, [string]$Face = $Font) {
+    if ($Width -lt 12) { $Width = 12 }
+    if (-not $Text) { return 1 }
+    $f = Get-GdiFont $Sz $Bold $Face
+    $lh = [double]$f.GetHeight($script:Gfx)
+    $box = New-Object System.Drawing.SizeF([single]($Width * 0.94), [single]100000)
+    $total = 0
+    foreach ($seg in $Text.Split("`n")) {
+        if ($seg.Length -eq 0) { $total++; continue }
+        $h = [double]$script:Gfx.MeasureString($seg, $f, $box, $script:Fmt).Height
+        $total += [int][Math]::Max(1, [Math]::Round($h / $lh))
+    }
+    return $total
+}
+
+# ------------------------------------------------------------------------------------------
+# 6. XML helpers
+# ------------------------------------------------------------------------------------------
+$NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+$NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+$NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+$NSDECL = "xmlns:a=`"$NS_A`" xmlns:r=`"$NS_R`" xmlns:p=`"$NS_P`""
+$REL = $NS_R
+$CT = 'application/vnd.openxmlformats-officedocument.presentationml'
+$XMLHEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n"
+$GRP = '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+
+# all layout numbers below are points on a 960 x 540 slide (13.333 x 7.5 inch)
+$SW = 960.0; $SH = 540.0; $MX = 48.0; $CW = 864.0
+$TOP = 108.0; $TOP_NOTITLE = 40.0; $BOTTOM = 512.0
+$GAP = 14.0
+$SCALES = @(1.0, 0.9, 0.8, 0.7)
+$SPLIT = 0.8
+$MINSCALE = 0.7
+
+function E([double]$Pt) { return [long][Math]::Round($Pt * 12700) }
+function X([string]$s) {
+    if ($null -eq $s) { return '' }
+    $s = [regex]::Replace($s, '[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]', '')
+    return [Security.SecurityElement]::Escape($s)
+}
+function Get-Xfrm([double]$x, [double]$y, [double]$w, [double]$h, [string]$Tag = 'a:xfrm', [string]$Attr = '') {
+    return "<$Tag$Attr><a:off x=`"$(E $x)`" y=`"$(E $y)`"/><a:ext cx=`"$([Math]::Max(0, (E $w)))`" cy=`"$([Math]::Max(0, (E $h)))`"/></$Tag>"
+}
+$fontX = X $Font
+$FILL_ACCENT = '<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>'
+$FILL_TINT = '<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="12000"/><a:lumOff val="88000"/></a:schemeClr></a:solidFill>'
+$FILL_ACCENT_DARK = '<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill>'
+$FILL_WHITE = '<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+function Get-Solid([string]$Hex) { return "<a:solidFill><a:srgbClr val=`"$Hex`"/></a:solidFill>" }
+
+$script:Sid = 1
+$script:Rels = New-List
+$script:Stat = @{ slides = 0; tables = 0; pictures = 0; shapes = 0; connectors = 0; notes = 0; links = 0; placeholders = 0 }
+function Next-Id { $script:Sid++; return $script:Sid }
+function Add-Rel([string]$Kind, [string]$Target) {
+    foreach ($r in $script:Rels) { if ($r['kind'] -eq $Kind -and $r['target'] -eq $Target) { return [string]$r['id'] } }
+    $id = 'rId' + ($script:Rels.Count + 2)
+    [void]$script:Rels.Add(@{ kind = $Kind; target = $Target; id = $id })
+    return $id
+}
+
+function Get-RunXml($r, [int]$Sz, [string]$FillXml, [bool]$Bold = $false, [string]$Face = '') {
+    if ($r.ContainsKey('br')) { return '<a:br/>' }
+    $at = ' lang="ko-KR" altLang="en-US"'
+    if ($Sz -gt 0) { $at += " sz=`"$($Sz * 100)`"" }
+    if ($Bold -or $r.ContainsKey('b')) { $at += ' b="1"' }
+    if ($r.ContainsKey('i')) { $at += ' i="1"' }
+    if ($r.ContainsKey('s')) { $at += ' strike="sngStrike"' }
+    $at += ' dirty="0"'
+    $inner = $FillXml
+    if ($r.ContainsKey('code')) { $inner += '<a:latin typeface="Consolas"/>' }
+    elseif ($Face) { $inner += "<a:latin typeface=`"$Face`"/><a:ea typeface=`"$fontX`"/>" }
+    if ($r.ContainsKey('href')) {
+        $href = [string]$r['href']
+        if ($href -match '^(https?|mailto|ftp):') {
+            $ok = $true
+            try { [void](New-Object Uri($href, [UriKind]::Absolute)) } catch { $ok = $false }
+            if ($ok) { $rid = Add-Rel 'link' $href; $inner += "<a:hlinkClick r:id=`"$rid`"/>"; $script:Stat.links++ }
+        }
+    }
+    return "<a:r><a:rPr$at>$inner</a:rPr><a:t>$(X ([string]$r['t']))</a:t></a:r>"
+}
+function Get-RunsXml([string]$Text, [int]$Sz, [string]$FillXml = '', [bool]$Bold = $false, [string]$Face = '') {
+    $sb = New-Object Text.StringBuilder
+    foreach ($r in (Get-Runs $Text)) { [void]$sb.Append((Get-RunXml $r $Sz $FillXml $Bold $Face)) }
+    if ($sb.Length -eq 0) { $szAt = ''; if ($Sz -gt 0) { $szAt = ' sz="' + ($Sz * 100) + '"' }; return '<a:endParaRPr lang="ko-KR"' + $szAt + '/>' }
+    return $sb.ToString()
+}
+
+# ------------------------------------------------------------------------------------------
+# 7. regions: what one slide holds, and how tall each piece is
+# ------------------------------------------------------------------------------------------
+function Get-Regions($Slide) {
+    $blocks = @($Slide['blocks'])
+    $h3 = @(); $first = -1
+    for ($i = 0; $i -lt $blocks.Count; $i++) { if ($blocks[$i]['t'] -eq 'h3') { $h3 += $i; if ($first -lt 0) { $first = $i } } }
+    $cards = ($h3.Count -ge 2)
+    if ($cards) { for ($i = $first; $i -lt $blocks.Count; $i++) { if ($blocks[$i]['t'] -notin @('h3', 'para')) { $cards = $false; break } } }
+    $regs = New-List
+    $text = $null
+    $limit = $(if ($cards) { $first } else { $blocks.Count })
+    for ($i = 0; $i -lt $limit; $i++) {
+        $b = $blocks[$i]
+        if ($b['t'] -eq 'h3') { $b = @{ t = 'para'; kind = 'h'; lvl = 0; text = $b['text']; line = $b['line'] } }
+        if ($b['t'] -eq 'para') {
+            if ($null -eq $text) { $text = @{ t = 'text'; paras = (New-List); line = $b['line']; _m = @{} }; [void]$regs.Add($text) }
+            [void]$text['paras'].Add($b)
+            continue
+        }
+        $text = $null
+        $b['_m'] = @{}
+        [void]$regs.Add($b)
+    }
+    if ($cards) {
+        $all = New-List; $c = $null
+        for ($i = $first; $i -lt $blocks.Count; $i++) {
+            $b = $blocks[$i]
+            if ($b['t'] -eq 'h3') { $c = @{ title = $b['text']; paras = (New-List); line = $b['line'] }; [void]$all.Add($c) }
+            else { [void]$c['paras'].Add($b) }
+        }
+        $chunks = [int][Math]::Ceiling($all.Count / 6.0)
+        $per = [int][Math]::Ceiling($all.Count / [double]$chunks)
+        for ($k = 0; $k -lt $all.Count; $k += $per) {
+            $part = New-List
+            for ($j = $k; $j -lt [Math]::Min($all.Count, $k + $per); $j++) { [void]$part.Add($all[$j]) }
+            [void]$regs.Add(@{ t = 'cards'; cards = $part; line = $part[0]['line']; _m = @{} })
+        }
+    }
+    return , $regs
+}
+
+function Get-TextSizes([double]$s) { return @([int][Math]::Round(20 * $s), [int][Math]::Round(17 * $s), [int][Math]::Round(15 * $s)) }
+function Get-ParaHeight($p, [double]$W, $sz, [bool]$First) {
+    $kind = [string]$p['kind']; $lvl = [int]$p['lvl']
+    $size = $(if ($kind -in @('p', 'h')) { $sz[0] } else { $sz[$lvl] })
+    $ind = $(if ($kind -in @('b', 'n')) { 20 + 24 * $lvl } else { 0 })
+    $lines = Measure-Lines (Get-Plain ([string]$p['text'])) $size ($W - 14.4 - $ind) ($kind -eq 'h')
+    $gap = $(if ($First) { 0 } elseif ($kind -in @('b', 'n') -and $lvl -gt 0) { 3 } else { 7 })
+    return $lines * (Get-LineHeight $size) + $gap
+}
+function Measure-Text($rg, [double]$W, [double]$s) {
+    $sz = Get-TextSizes $s; $h = 8.0; $first = $true
+    foreach ($p in $rg['paras']) { $h += Get-ParaHeight $p $W $sz $first; $first = $false }
+    return $h
+}
+
+$NUM_RX = '^[\s+\-\u2212\u00B1]?[\d][\d,.]*\s*(%|[A-Za-z\uAC00-\uD7A3]{0,3})$'
+function Measure-Table($rg, [double]$W, [double]$s) {
+    $sz = [int][Math]::Max(10, [Math]::Round(14 * $s))
+    $ncol = [Math]::Max(1, @($rg['head']).Count)
+    foreach ($r in $rg['rows']) { if (@($r).Count -gt $ncol) { $ncol = @($r).Count } }
+    $nat = New-Object double[] $ncol
+    $numeric = New-Object bool[] $ncol
+    for ($c = 0; $c -lt $ncol; $c++) {
+        $numeric[$c] = ($rg['rows'].Count -gt 0)
+        $hw = $(if ($c -lt @($rg['head']).Count) { Measure-Width (Get-Plain ([string]$rg['head'][$c])) $sz $true } else { 0 })
+        $nat[$c] = $hw
+        foreach ($r in $rg['rows']) {
+            $v = $(if ($c -lt @($r).Count) { Get-Plain ([string]$r[$c]) } else { '' })
+            $cellW = Measure-Width $v $sz
+            if ($cellW -gt $nat[$c]) { $nat[$c] = $cellW }
+            if ($v.Trim() -and $v.Trim() -notmatch $NUM_RX) { $numeric[$c] = $false }
+        }
+        $nat[$c] = [Math]::Min($W * 0.5, [Math]::Max(40, $nat[$c] + 22))
+    }
+    $sum = 0.0; foreach ($v in $nat) { $sum += $v }
+    $cols = New-Object double[] $ncol
+    for ($c = 0; $c -lt $ncol; $c++) { $cols[$c] = [Math]::Max(36, $nat[$c] / $sum * $W) }
+    $sum = 0.0; foreach ($v in $cols) { $sum += $v }
+    for ($c = 0; $c -lt $ncol; $c++) { $cols[$c] = $cols[$c] / $sum * $W }
+    $lh = Get-LineHeight $sz
+    $rowH = New-List
+    $headH = 0.0
+    $allRows = New-List; [void]$allRows.Add($rg['head']); foreach ($r in $rg['rows']) { [void]$allRows.Add($r) }
+    $ri = 0
+    foreach ($r in $allRows) {
+        $max = 1
+        for ($c = 0; $c -lt $ncol; $c++) {
+            $v = $(if ($c -lt @($r).Count) { Get-Plain ([string]$r[$c]) } else { '' })
+            $n = Measure-Lines $v $sz ($cols[$c] - 16) ($ri -eq 0)
+            if ($n -gt $max) { $max = $n }
+        }
+        $h = $max * $lh + 11
+        if ($ri -eq 0) { $headH = $h } else { [void]$rowH.Add($h) }
+        $ri++
+    }
+    $total = $headH; foreach ($h in $rowH) { $total += $h }
+    return @{ sz = $sz; ncol = $ncol; cols = $cols; headH = $headH; rowH = $rowH; h = $total + 4; numeric = $numeric }
+}
+
+function Measure-Cards($rg, [double]$W, [double]$s) {
+    $n = $rg['cards'].Count
+    $cols = $(if ($n -le 4) { $n } else { [int][Math]::Ceiling($n / 2.0) })
+    $rows = [int][Math]::Ceiling($n / [double]$cols)
+    $cw = ($W - $GAP * ($cols - 1)) / $cols
+    $tsz = [int][Math]::Round(17 * $s); $bsz = [int][Math]::Round(14 * $s)
+    $maxH = 0.0
+    foreach ($c in $rg['cards']) {
+        $h = 26 + (Measure-Lines (Get-Plain ([string]$c['title'])) $tsz ($cw - 26) $true) * (Get-LineHeight $tsz)
+        foreach ($p in $c['paras']) {
+            $ind = $(if ($p['kind'] -in @('b', 'n')) { 14 * ([int]$p['lvl'] + 1) } else { 0 })
+            $h += 5 + (Measure-Lines (Get-Plain ([string]$p['text'])) $bsz ($cw - 26 - $ind) ($p['kind'] -eq 'h')) * (Get-LineHeight $bsz)
+        }
+        if ($h -gt $maxH) { $maxH = $h }
+    }
+    return @{ cols = $cols; rows = $rows; cw = $cw; ch = $maxH; h = $rows * $maxH + $GAP * ($rows - 1); tsz = $tsz; bsz = $bsz }
+}
+
+function Measure-Code($rg, [double]$W, [double]$s) {
+    $sz = [int][Math]::Max(9, [Math]::Round(13 * $s)); $n = 0
+    foreach ($l in $rg['lines']) { $n += Measure-Lines ([string]$l) $sz ($W - 24) $false 'Consolas' }
+    return @{ sz = $sz; h = 20 + $n * (Get-LineHeight $sz 'Consolas') }
+}
+function Measure-Quote($rg, [double]$W, [double]$s) {
+    $sz = [int][Math]::Round(17 * $s); $h = 24.0; $first = $true
+    foreach ($p in $rg['paras']) { $h += (Measure-Lines (Get-Plain ([string]$p['text'])) $sz ($W - 40)) * (Get-LineHeight $sz) + $(if ($first) { 0 } else { 6 }); $first = $false }
+    return @{ sz = $sz; h = $h }
+}
+
+$script:Media = @{}
+$script:MediaOrder = New-List
+function Get-ImageInfo($rg) {
+    if ($rg.ContainsKey('info')) { return $rg['info'] }
+    $rg['info'] = $null
+    $p = ([string]$rg['path']).Trim()
+    if ($p -match '^(https?|ftp):') { Add-Warning ([int]$rg['line']) "a web picture cannot be fetched ($p). Save the picture next to the deck file and use its file name."; return $null }
+    $p = $p -replace '^file:/+', ''
+    try { $p = [Uri]::UnescapeDataString($p) } catch { }
+    $full = $p
+    if (-not [IO.Path]::IsPathRooted($p)) { $full = Join-Path $deckDir $p }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { Add-Warning ([int]$rg['line']) "picture not found: $p. A placeholder box was put in its place."; return $null }
+    $full = (Resolve-Path -LiteralPath $full).ProviderPath
+    $key = $full.ToLowerInvariant()
+    if (-not $script:Media.ContainsKey($key)) {
+        $e = [IO.Path]::GetExtension($full).ToLowerInvariant()
+        $ctype = @{ '.png' = 'image/png'; '.jpg' = 'image/jpeg'; '.jpeg' = 'image/jpeg'; '.gif' = 'image/gif'; '.bmp' = 'image/bmp' }[$e]
+        if (-not $ctype) { Add-Warning ([int]$rg['line']) "picture type '$e' is not supported (use png, jpg, gif or bmp): $p. A placeholder box was put in its place."; return $null }
+        $w = 0; $h = 0
+        try { $im = [System.Drawing.Image]::FromFile($full); try { $w = $im.Width; $h = $im.Height } finally { $im.Dispose() } }
+        catch { Add-Warning ([int]$rg['line']) "picture could not be read: $p. A placeholder box was put in its place."; return $null }
+        $no = $script:MediaOrder.Count + 1
+        $script:Media[$key] = @{ key = $key; file = $full; ct = $ctype; ext = $e.TrimStart('.'); w = $w; h = $h; uri = "/ppt/media/image$no$e" }
+        [void]$script:MediaOrder.Add($key)
+    }
+    $rg['info'] = $script:Media[$key]
+    return $rg['info']
+}
+
+$script:DgState = $null; $script:DgAdj = $null; $script:DgEdges = $null; $script:DgBack = $null
+function Visit-Node([string]$Id) {
+    $script:DgState[$Id] = 1
+    foreach ($ei in $script:DgAdj[$Id]) {
+        $to = [string]$script:DgEdges[$ei]['b']
+        if ($to -eq $Id) { $script:DgBack[$ei] = 2; continue }
+        $st = $script:DgState[$to]
+        if ($st -eq 1) { $script:DgBack[$ei] = 1 } elseif (-not $st) { Visit-Node $to }
+    }
+    $script:DgState[$Id] = 2
+}
+function Get-DiagramPlan($rg) {
+    if ($rg.ContainsKey('plan')) { return $rg['plan'] }
+    $ids = @($rg['nodes'].Keys)
+    $edges = @($rg['edges'])
+    $script:DgState = @{}; $script:DgAdj = @{}; $script:DgEdges = $edges; $script:DgBack = @{}
+    foreach ($id in $ids) { $script:DgAdj[$id] = New-List }
+    for ($i = 0; $i -lt $edges.Count; $i++) { [void]$script:DgAdj[[string]$edges[$i]['a']].Add($i) }
+    foreach ($id in $ids) { if (-not $script:DgState[$id]) { Visit-Node $id } }
+    $layer = @{}; foreach ($id in $ids) { $layer[$id] = 0 }
+    for ($pass = 0; $pass -lt $ids.Count; $pass++) {
+        $changed = $false
+        for ($i = 0; $i -lt $edges.Count; $i++) {
+            if ($script:DgBack.ContainsKey($i)) { continue }
+            $a = [string]$edges[$i]['a']; $b = [string]$edges[$i]['b']
+            if ($layer[$b] -lt $layer[$a] + 1) { $layer[$b] = $layer[$a] + 1; $changed = $true }
+        }
+        if (-not $changed) { break }
+    }
+    $nL = 0; foreach ($id in $ids) { if ($layer[$id] + 1 -gt $nL) { $nL = $layer[$id] + 1 } }
+    $order = @{}; $layers = New-List
+    for ($L = 0; $L -lt $nL; $L++) {
+        $members = New-List
+        $idx = 0
+        foreach ($id in $ids) {
+            if ($layer[$id] -eq $L) {
+                $sum = 0.0; $cnt = 0
+                for ($i = 0; $i -lt $edges.Count; $i++) {
+                    if ($script:DgBack.ContainsKey($i)) { continue }
+                    if ([string]$edges[$i]['b'] -eq $id -and $order.ContainsKey([string]$edges[$i]['a'])) { $sum += $order[[string]$edges[$i]['a']]; $cnt++ }
+                }
+                $key = $(if ($cnt -gt 0) { $sum / $cnt } else { 1000 + $idx })
+                [void]$members.Add(@{ id = $id; key = [double]$key; idx = $idx })
+            }
+            $idx++
+        }
+        $sorted = @($members | Sort-Object @{ Expression = { $_['key'] } }, @{ Expression = { $_['idx'] } })
+        $names = New-List; $pos = 0
+        foreach ($m in $sorted) { $order[[string]$m['id']] = $pos; [void]$names.Add([string]$m['id']); $pos++ }
+        [void]$layers.Add($names)
+    }
+    $maxR = 1; foreach ($l in $layers) { if ($l.Count -gt $maxR) { $maxR = $l.Count } }
+    $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack }
+    if ($ids.Count -gt 24) { Add-Warning ([int]$rg['line']) "the diagram has $($ids.Count) nodes; boxes will be small. Split it into two diagrams." }
+    return $rg['plan']
+}
+
+# min = the least height the region can live with, want = the height it would like
+function Get-RegionSize($rg, [double]$W, [double]$s) {
+    $key = "$([Math]::Round($W, 1))|$s"
+    if ($rg['_m'].ContainsKey($key)) { return $rg['_m'][$key] }
+    $r = $null
+    switch ([string]$rg['t']) {
+        'text' { $h = Measure-Text $rg $W $s; $r = @{ min = $h; want = $h } }
+        'table' { $m = Measure-Table $rg $W $s; $r = @{ min = $m['h']; want = $m['h']; m = $m } }
+        'cards' { $m = Measure-Cards $rg $W $s; $r = @{ min = $m['h']; want = $m['h']; m = $m } }
+        'code' { $m = Measure-Code $rg $W $s; $r = @{ min = $m['h']; want = $m['h']; m = $m } }
+        'quote' { $m = Measure-Quote $rg $W $s; $r = @{ min = $m['h']; want = $m['h']; m = $m } }
+        'image' {
+            $info = Get-ImageInfo $rg
+            if ($null -eq $info) { $r = @{ min = 90.0; want = 150.0 } }
+            else {
+                $pct = $(if ([double]$rg['width'] -gt 0 -and -not $rg.ContainsKey('incol')) { [Math]::Min(100.0, [double]$rg['width']) } else { 100.0 })
+                $tw = [Math]::Min($W * $pct / 100.0, $info['w'] * 0.75 * 2)
+                $want = $tw * $info['h'] / [Math]::Max(1, $info['w'])
+                $r = @{ min = [Math]::Min($want, 150.0 * $s); want = $want }
+            }
+        }
+        'diagram' {
+            $plan = Get-DiagramPlan $rg
+            $n = $(if ($rg['dir'] -eq 'TB') { $plan['nL'] } else { $plan['maxR'] })
+            $r = @{ min = [Math]::Max(90.0, $n * 46.0 * $s); want = [Math]::Max(160.0, $n * 104.0) }
+        }
+    }
+    $rg['_m'][$key] = $r
+    return $r
+}
+
+function Test-Fit($Regs, [double]$W, [double]$H, [double]$s) {
+    $need = 0.0; $n = 0
+    foreach ($rg in $Regs) { $need += (Get-RegionSize $rg $W $s)['min']; $n++ }
+    return (($need + $GAP * $s * ($n - 1)) -le ($H + 0.5))
+}
+function Get-BestScale($Regs, [double]$W, [double]$H) {
+    foreach ($s in $SCALES) { if (Test-Fit $Regs $W $H $s) { return $s } }
+    return 0.0
+}
+
+function Copy-Region($rg) { $c = $rg.Clone(); $c['_m'] = @{}; return $c }
+# Cuts a region so that its head fits in the given height. Returns $null when it cannot be cut.
+function Split-Region($rg, [double]$W, [double]$H, [double]$s) {
+    switch ([string]$rg['t']) {
+        'text' {
+            $sz = Get-TextSizes $s; $acc = 8.0; $k = 0
+            foreach ($p in $rg['paras']) {
+                $acc += Get-ParaHeight $p $W $sz ($k -eq 0)
+                if ($acc -gt $H -and $k -gt 0) { break }
+                $k++
+            }
+            if ($k -ge $rg['paras'].Count) { $k = $rg['paras'].Count - 1 }
+            if ($k -gt 1 -and $rg['paras'][$k - 1]['kind'] -eq 'h') { $k-- }
+            if ($k -lt 1) { return $null }
+            $a = Copy-Region $rg; $b = Copy-Region $rg
+            $a['paras'] = New-List; $b['paras'] = New-List
+            for ($i = 0; $i -lt $rg['paras'].Count; $i++) { if ($i -lt $k) { [void]$a['paras'].Add($rg['paras'][$i]) } else { [void]$b['paras'].Add($rg['paras'][$i]) } }
+            $b['line'] = $b['paras'][0]['line']
+            return @{ head = $a; tail = $b }
+        }
+        'table' {
+            $m = Measure-Table $rg $W $s
+            $acc = $m['headH'] + 4; $k = 0
+            foreach ($rh in $m['rowH']) { if ($acc + $rh -gt $H -and $k -gt 0) { break }; $acc += $rh; $k++ }
+            if ($k -ge $rg['rows'].Count) { $k = $rg['rows'].Count - 1 }
+            if ($k -lt 1) { return $null }
+            $a = Copy-Region $rg; $b = Copy-Region $rg
+            $a['rows'] = New-List; $b['rows'] = New-List
+            for ($i = 0; $i -lt $rg['rows'].Count; $i++) { if ($i -lt $k) { [void]$a['rows'].Add($rg['rows'][$i]) } else { [void]$b['rows'].Add($rg['rows'][$i]) } }
+            return @{ head = $a; tail = $b }
+        }
+        'code' {
+            $sz = [int][Math]::Max(9, [Math]::Round(13 * $s)); $lh = Get-LineHeight $sz 'Consolas'
+            $acc = 20.0; $k = 0
+            foreach ($l in $rg['lines']) { $n = Measure-Lines ([string]$l) $sz ($W - 24) $false 'Consolas'; if ($acc + $n * $lh -gt $H -and $k -gt 0) { break }; $acc += $n * $lh; $k++ }
+            if ($k -ge $rg['lines'].Count) { $k = $rg['lines'].Count - 1 }
+            if ($k -lt 1) { return $null }
+            $a = Copy-Region $rg; $b = Copy-Region $rg
+            $a['lines'] = New-List; $b['lines'] = New-List
+            for ($i = 0; $i -lt $rg['lines'].Count; $i++) { if ($i -lt $k) { [void]$a['lines'].Add($rg['lines'][$i]) } else { [void]$b['lines'].Add($rg['lines'][$i]) } }
+            return @{ head = $a; tail = $b }
+        }
+        'cards' {
+            $m = Measure-Cards $rg $W $s
+            if ($m['rows'] -lt 2) { return $null }
+            $a = Copy-Region $rg; $b = Copy-Region $rg
+            $a['cards'] = New-List; $b['cards'] = New-List
+            for ($i = 0; $i -lt $rg['cards'].Count; $i++) { if ($i -lt $m['cols']) { [void]$a['cards'].Add($rg['cards'][$i]) } else { [void]$b['cards'].Add($rg['cards'][$i]) } }
+            return @{ head = $a; tail = $b }
+        }
+    }
+    return $null
+}
+
+# Spreads the regions of a slide over as many pages as they need.
+function Split-Pages($Regs, [double]$W, [double]$H) {
+    $pages = New-List
+    $queue = New-List; foreach ($r in $Regs) { [void]$queue.Add($r) }
+    $guard = 0; $cut = $false
+    while ($queue.Count -gt 0 -and $guard -lt 300) {
+        $guard++
+        $all = @($queue)
+        if ($cut -and (Test-Fit $all $W $H $SPLIT)) { [void]$pages.Add(@{ regs = $all; s = $SPLIT }); break }
+        if ($all.Count -eq 1 -and $all[0]['t'] -eq 'text' -and $pages.Count -eq 0 -and (Get-RegionSize $all[0] $W 1.15)['min'] -le $H * 0.62) {
+            [void]$pages.Add(@{ regs = $all; s = 1.15 }); break
+        }
+        $s = Get-BestScale $all $W $H
+        if ($s -gt 0 -and -not ($cut -and $s -lt $SPLIT)) { [void]$pages.Add(@{ regs = $all; s = $s }); break }
+        $k = 0
+        for ($n = $all.Count - 1; $n -ge 1; $n--) { if (Test-Fit @($all[0..($n - 1)]) $W $H $SPLIT) { $k = $n; break } }
+        if ($k -ge 1) {
+            $part = New-List; for ($i = 0; $i -lt $k; $i++) { [void]$part.Add($all[$i]) }
+            $used = 0.0; foreach ($rg in $part) { $used += (Get-RegionSize $rg $W $SPLIT)['min'] + $GAP * $SPLIT }
+            $left = $H - $used
+            $tailFirst = $null
+            if ($left -ge $H * 0.4) {
+                $pair = Split-Region $all[$k] $W $left $SPLIT
+                if ($null -ne $pair -and (Get-RegionSize $pair['head'] $W $SPLIT)['min'] -le $left + 0.5) { [void]$part.Add($pair['head']); $tailFirst = $pair['tail'] }
+            }
+            for ($i = 0; $i -lt $k; $i++) { $queue.RemoveAt(0) }
+            if ($null -ne $tailFirst) { $queue[0] = $tailFirst }
+            $ps = Get-BestScale @($part) $W $H
+            if ($ps -le 0 -or $null -ne $tailFirst) { $ps = $SPLIT }
+            if ($null -ne $tailFirst) { $cut = $true }
+            [void]$pages.Add(@{ regs = @($part); s = $ps })
+            continue
+        }
+        $pair = Split-Region $all[0] $W $H $SPLIT
+        if ($null -eq $pair) {
+            if (-not (Test-Fit @($all[0]) $W $H $MINSCALE)) {
+                Add-Warning ([int]$all[0]['line']) "a $($all[0]['t']) block is taller than one slide even at the smallest text size; it runs past the bottom edge. Shorten it or split it by hand."
+            }
+            [void]$pages.Add(@{ regs = @($all[0]); s = $MINSCALE })
+            $queue.RemoveAt(0)
+        } else {
+            [void]$pages.Add(@{ regs = @($pair['head']); s = $SPLIT })
+            $queue[0] = $pair['tail']; $cut = $true
+        }
+    }
+    return , $pages
+}
+
+# Gives every region its rectangle, top to bottom. Pictures and diagrams take what is left.
+function Set-Stack($Regs, [double]$X0, [double]$Y0, [double]$W, [double]$H, [double]$s) {
+    $placed = New-List
+    $sizes = New-List; $fixed = 0.0; $flex = 0
+    foreach ($rg in $Regs) {
+        $m = Get-RegionSize $rg $W $s
+        [void]$sizes.Add($m); $fixed += $m['min']
+        if ($m['want'] -gt $m['min'] + 0.5) { $flex++ }
+    }
+    $gap = $GAP * $s
+    $left = $H - $fixed - $gap * (@($Regs).Count - 1)
+    $y = $Y0; $i = 0
+    foreach ($rg in $Regs) {
+        $m = $sizes[$i]; $rh = [double]$m['min']
+        if ($m['want'] -gt $m['min'] + 0.5 -and $left -gt 0) {
+            $add = [Math]::Min($m['want'] - $m['min'], $left / [Math]::Max(1, $flex))
+            $rh += $add; $left -= $add; $flex--
+        }
+        if (@($Regs).Count -eq 1 -and $rg['t'] -eq 'cards') {
+            $rows = [int]$m['m']['rows']
+            $target = $(if ($rows -eq 1) { $H * 0.56 } else { $H })
+            $rh = [Math]::Min($H, [Math]::Max($rh, $target))
+        }
+        if (@($Regs).Count -eq 1 -and $rg['t'] -in @('image', 'diagram') -and $rh -lt $H) { $y += ($H - $rh) * 0.35 }
+        [void]$placed.Add(@{ rg = $rg; x = $X0; y = $y; w = $W; h = $rh })
+        $y += $rh + $gap; $i++
+    }
+    return , $placed
+}
+
+# ------------------------------------------------------------------------------------------
+# 8. drawing each kind of region
+# ------------------------------------------------------------------------------------------
+$script:PhNext = 0     # next free body placeholder index on this slide (1, 2), 0 = none left
+function Get-TextParasXml($Paras, [double]$s, [bool]$Ph) {
+    $sz = Get-TextSizes $s
+    $sb = New-Object Text.StringBuilder
+    foreach ($p in $Paras) {
+        $kind = [string]$p['kind']; $lvl = [int]$p['lvl']
+        $size = $(if ($kind -in @('p', 'h')) { $sz[0] } else { $sz[$lvl] })
+        $ppr = ''
+        if ($Ph) {
+            if ($kind -eq 'b') { $ppr = "<a:pPr lvl=`"$lvl`"/>" }
+            elseif ($kind -eq 'n') { $ppr = "<a:pPr lvl=`"$lvl`"><a:buFont typeface=`"+mj-lt`"/><a:buAutoNum type=`"arabicPeriod`"/></a:pPr>" }
+            else { $ppr = '<a:pPr marL="0" indent="0"><a:buNone/></a:pPr>' }
+        } else {
+            $bef = $(if ($kind -in @('b', 'n') -and $lvl -gt 0) { 300 } else { 700 })
+            $spc = "<a:spcBef><a:spcPts val=`"$bef`"/></a:spcBef>"
+            if ($kind -eq 'b') { $ppr = "<a:pPr marL=`"$(E (20 + 24 * $lvl))`" indent=`"$(E (-20))`">$spc<a:buClr><a:schemeClr val=`"accent1`"/></a:buClr><a:buFont typeface=`"Arial`"/><a:buChar char=`"&#8226;`"/></a:pPr>" }
+            elseif ($kind -eq 'n') { $ppr = "<a:pPr marL=`"$(E (20 + 24 * $lvl))`" indent=`"$(E (-20))`">$spc<a:buFont typeface=`"+mj-lt`"/><a:buAutoNum type=`"arabicPeriod`"/></a:pPr>" }
+            else { $ppr = "<a:pPr marL=`"0`" indent=`"0`">$spc<a:buNone/></a:pPr>" }
+        }
+        [void]$sb.Append('<a:p>').Append($ppr).Append((Get-RunsXml ([string]$p['text']) $size '' ($kind -eq 'h'))).Append('</a:p>')
+    }
+    if ($sb.Length -eq 0) { [void]$sb.Append('<a:p><a:endParaRPr lang="ko-KR"/></a:p>') }
+    return $sb.ToString()
+}
+
+function Get-TextXml($pl, [double]$s) {
+    $rg = $pl['rg']
+    if ($script:PhNext -ge 1 -and $script:PhNext -le 2) {
+        $idx = $script:PhNext
+        $script:PhNext = $(if ($idx -eq 1) { 2 } else { 0 })
+        $id = Next-Id; $script:Stat.placeholders++
+        $rg['_ph'] = $idx
+        return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Content Placeholder $id`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph PHATTR$idx/></p:nvPr></p:nvSpPr>" +
+            "<p:spPr>$(Get-Xfrm $pl['x'] $pl['y'] $pl['w'] $pl['h'])</p:spPr><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>$(Get-TextParasXml $rg['paras'] $s $true)</p:txBody></p:sp>"
+    }
+    $id = Next-Id; $script:Stat.shapes++
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Text $id`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr>" +
+        "<p:spPr>$(Get-Xfrm $pl['x'] $pl['y'] $pl['w'] $pl['h'])<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>" +
+        "<p:txBody><a:bodyPr wrap=`"square`" rtlCol=`"0`"><a:normAutofit/></a:bodyPr><a:lstStyle/>$(Get-TextParasXml $rg['paras'] $s $false)</p:txBody></p:sp>"
+}
+
+function Get-CellLn([string]$Tag) { return "<a:$Tag w=`"6350`"><a:solidFill><a:srgbClr val=`"D5DAE1`"/></a:solidFill></a:$Tag>" }
+function Get-TableXml($pl, [double]$s) {
+    $rg = $pl['rg']
+    $m = Measure-Table $rg $pl['w'] $s
+    $id = Next-Id; $script:Stat.tables++
+    $grid = New-Object Text.StringBuilder; $cx = [long]0
+    foreach ($cw in $m['cols']) { $e = [long][Math]::Max(1, (E $cw)); $cx += $e; [void]$grid.Append("<a:gridCol w=`"$e`"/>") }
+    $body = New-Object Text.StringBuilder; $cy = [long]0
+    $lns = (Get-CellLn 'lnL') + (Get-CellLn 'lnR') + (Get-CellLn 'lnT') + (Get-CellLn 'lnB')
+    $rowsAll = New-List; [void]$rowsAll.Add($rg['head']); foreach ($r in $rg['rows']) { [void]$rowsAll.Add($r) }
+    for ($ri = 0; $ri -lt $rowsAll.Count; $ri++) {
+        $r = $rowsAll[$ri]
+        $rh = [long](E $(if ($ri -eq 0) { $m['headH'] } else { $m['rowH'][$ri - 1] })); $cy += $rh
+        [void]$body.Append("<a:tr h=`"$rh`">")
+        for ($c = 0; $c -lt $m['ncol']; $c++) {
+            $v = $(if ($c -lt @($r).Count) { [string]$r[$c] } else { '' })
+            $al = $(if ($c -lt @($rg['align']).Count -and $rg['align'][$c]) { [string]$rg['align'][$c] } elseif ($m['numeric'][$c]) { 'r' } else { 'l' })
+            $fill = $(if ($ri -eq 0) { $FILL_ACCENT } elseif ($ri % 2 -eq 0) { Get-Solid 'F5F7FA' } else { $FILL_WHITE })
+            $clr = $(if ($ri -eq 0) { $FILL_WHITE } else { Get-Solid '1F2937' })
+            [void]$body.Append("<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn=`"$al`"/>").Append((Get-RunsXml $v $m['sz'] $clr ($ri -eq 0))).Append('</a:p></a:txBody>')
+            [void]$body.Append("<a:tcPr marL=`"$(E 8)`" marR=`"$(E 8)`" marT=`"$(E 4)`" marB=`"$(E 4)`" anchor=`"ctr`">$lns$fill</a:tcPr></a:tc>")
+        }
+        [void]$body.Append('</a:tr>')
+    }
+    return "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=`"$id`" name=`"Table $id`"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=`"1`"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>" +
+        "<p:xfrm><a:off x=`"$(E $pl['x'])`" y=`"$(E $pl['y'])`"/><a:ext cx=`"$cx`" cy=`"$cy`"/></p:xfrm>" +
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"/>' +
+        "<a:tblGrid>$($grid.ToString())</a:tblGrid>$($body.ToString())</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+function Get-ShapeParas($Paras, [int]$Sz, [string]$FillXml) {
+    $sb = New-Object Text.StringBuilder
+    foreach ($p in $Paras) {
+        $kind = [string]$p['kind']; $lvl = [int]$p['lvl']
+        $spc = '<a:spcBef><a:spcPts val="500"/></a:spcBef>'
+        if ($kind -eq 'b') { $ppr = "<a:pPr marL=`"$(E (14 * ($lvl + 1)))`" indent=`"$(E (-14))`">$spc<a:buClr><a:schemeClr val=`"accent1`"/></a:buClr><a:buFont typeface=`"Arial`"/><a:buChar char=`"&#8226;`"/></a:pPr>" }
+        elseif ($kind -eq 'n') { $ppr = "<a:pPr marL=`"$(E (14 * ($lvl + 1)))`" indent=`"$(E (-14))`">$spc<a:buFont typeface=`"+mj-lt`"/><a:buAutoNum type=`"arabicPeriod`"/></a:pPr>" }
+        else { $ppr = "<a:pPr>$spc</a:pPr>" }
+        [void]$sb.Append('<a:p>').Append($ppr).Append((Get-RunsXml ([string]$p['text']) $Sz $FillXml ($kind -eq 'h'))).Append('</a:p>')
+    }
+    return $sb.ToString()
+}
+function Get-BoxXml([string]$Name, [double]$x, [double]$y, [double]$w, [double]$h, [string]$Geom, [string]$FillXml, [string]$LnXml, [string]$BodyPr, [string]$Paras) {
+    $id = Next-Id; $script:Stat.shapes++
+    $script:LastId = $id
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"$Name $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>" +
+        "<p:spPr>$(Get-Xfrm $x $y $w $h)$Geom$FillXml$LnXml</p:spPr><p:txBody>$BodyPr<a:lstStyle/>$Paras</p:txBody></p:sp>"
+}
+$GEOM_RECT = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+$GEOM_ROUND = '<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 7000"/></a:avLst></a:prstGeom>'
+$LN_NONE = '<a:ln><a:noFill/></a:ln>'
+$script:LastId = 0
+
+function Get-CardsXml($pl, [double]$s) {
+    $rg = $pl['rg']; $m = Measure-Cards $rg $pl['w'] $s
+    $rows = [int]$m['rows']; $cols = [int]$m['cols']
+    $ch = ($pl['h'] - $GAP * ($rows - 1)) / $rows
+    $sb = New-Object Text.StringBuilder
+    $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 13)`" tIns=`"$(E 12)`" rIns=`"$(E 13)`" bIns=`"$(E 12)`" rtlCol=`"0`" anchor=`"t`"><a:normAutofit/></a:bodyPr>"
+    for ($i = 0; $i -lt $rg['cards'].Count; $i++) {
+        $c = $rg['cards'][$i]
+        $col = $i % $cols; $row = [int][Math]::Floor($i / $cols)
+        $x = $pl['x'] + $col * ($m['cw'] + $GAP); $y = $pl['y'] + $row * ($ch + $GAP)
+        $paras = '<a:p>' + (Get-RunsXml ([string]$c['title']) $m['tsz'] $FILL_ACCENT_DARK $true) + '</a:p>' + (Get-ShapeParas $c['paras'] $m['bsz'] (Get-Solid '1F2937'))
+        [void]$sb.Append((Get-BoxXml 'Card' $x $y $m['cw'] $ch $GEOM_ROUND $FILL_TINT $LN_NONE $bp $paras))
+    }
+    return $sb.ToString()
+}
+
+function Get-CodeXml($pl, [double]$s) {
+    $rg = $pl['rg']; $m = Measure-Code $rg $pl['w'] $s
+    $sb = New-Object Text.StringBuilder
+    foreach ($l in $rg['lines']) {
+        if (([string]$l).Length -eq 0) { [void]$sb.Append("<a:p><a:endParaRPr lang=`"en-US`" sz=`"$($m['sz'] * 100)`"><a:latin typeface=`"Consolas`"/></a:endParaRPr></a:p>"); continue }
+        [void]$sb.Append("<a:p><a:r><a:rPr lang=`"en-US`" altLang=`"ko-KR`" sz=`"$($m['sz'] * 100)`" dirty=`"0`">$(Get-Solid '1F2937')<a:latin typeface=`"Consolas`"/></a:rPr><a:t>$(X ([string]$l))</a:t></a:r></a:p>")
+    }
+    $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 12)`" tIns=`"$(E 10)`" rIns=`"$(E 12)`" bIns=`"$(E 10)`" rtlCol=`"0`" anchor=`"t`"><a:normAutofit/></a:bodyPr>"
+    return Get-BoxXml 'Code' $pl['x'] $pl['y'] $pl['w'] $pl['h'] $GEOM_RECT (Get-Solid 'F3F4F6') '<a:ln w="6350"><a:solidFill><a:srgbClr val="D1D5DB"/></a:solidFill></a:ln>' $bp $sb.ToString()
+}
+
+function Get-QuoteXml($pl, [double]$s) {
+    $rg = $pl['rg']; $m = Measure-Quote $rg $pl['w'] $s
+    $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 20)`" tIns=`"$(E 12)`" rIns=`"$(E 20)`" bIns=`"$(E 12)`" rtlCol=`"0`" anchor=`"ctr`"><a:normAutofit/></a:bodyPr>"
+    $paras = Get-ShapeParas $rg['paras'] $m['sz'] (Get-Solid '1F2937')
+    return Get-BoxXml 'Callout' $pl['x'] $pl['y'] $pl['w'] $pl['h'] $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras
+}
+
+function Get-ImageXml($pl) {
+    $rg = $pl['rg']; $info = Get-ImageInfo $rg
+    if ($null -eq $info) {
+        $bp = '<a:bodyPr wrap="square" rtlCol="0" anchor="ctr"/>'
+        $label = $(if ($rg['alt']) { [string]$rg['alt'] } else { [string]$rg['path'] })
+        $paras = "<a:p><a:pPr algn=`"ctr`"/><a:r><a:rPr lang=`"ko-KR`" sz=`"1200`" dirty=`"0`">$(Get-Solid '6B7280')</a:rPr><a:t>$(X ('[picture] ' + $label))</a:t></a:r></a:p>"
+        return Get-BoxXml 'Picture placeholder' $pl['x'] $pl['y'] $pl['w'] $pl['h'] $GEOM_RECT (Get-Solid 'F3F4F6') '<a:ln w="12700"><a:solidFill><a:srgbClr val="9CA3AF"/></a:solidFill><a:prstDash val="dash"/></a:ln>' $bp $paras
+    }
+    $pct = $(if ([double]$rg['width'] -gt 0 -and -not $pl.ContainsKey('col')) { [Math]::Min(100.0, [double]$rg['width']) } else { 100.0 })
+    $maxW = [Math]::Min($pl['w'] * $pct / 100.0, $info['w'] * 0.75 * 2)
+    $k = [Math]::Min($maxW / $info['w'], $pl['h'] / $info['h'])
+    $w = $info['w'] * $k; $h = $info['h'] * $k
+    $x = $pl['x'] + ($pl['w'] - $w) / 2; $y = $pl['y'] + $(if ($pl.ContainsKey('col')) { 0 } else { ($pl['h'] - $h) / 2 })
+    $rid = Add-Rel 'image' ([string]$info['key'])
+    $id = Next-Id; $script:Stat.pictures++
+    return "<p:pic><p:nvPicPr><p:cNvPr id=`"$id`" name=`"Picture $id`" descr=`"$(X ([string]$rg['alt']))`"/><p:cNvPicPr><a:picLocks noChangeAspect=`"1`"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>" +
+        "<p:blipFill><a:blip r:embed=`"$rid`"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>" +
+        "<p:spPr>$(Get-Xfrm $x $y $w $h)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+}
+
+function Get-DiagramXml($pl) {
+    $rg = $pl['rg']; $plan = Get-DiagramPlan $rg
+    $tb = ($rg['dir'] -eq 'TB')
+    $nL = [int]$plan['nL']; $maxR = [int]$plan['maxR']
+    $x0 = [double]$pl['x']; $y0 = [double]$pl['y']; $w = [double]$pl['w']; $h = [double]$pl['h']
+    if ($tb) { $cellW = $w / $maxR; $cellH = $h / $nL; $nw = [Math]::Min(220.0, $cellW * 0.72); $nh = [Math]::Min(60.0, $cellH * 0.56) }
+    else { $cellW = $w / $nL; $cellH = $h / $maxR; $nw = [Math]::Min(200.0, $cellW * 0.66); $nh = [Math]::Min(68.0, $cellH * 0.64) }
+    $sb = New-Object Text.StringBuilder
+    $box = @{}
+    $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 5)`" tIns=`"$(E 3)`" rIns=`"$(E 5)`" bIns=`"$(E 3)`" rtlCol=`"0`" anchor=`"ctr`"/>"
+    for ($L = 0; $L -lt $plan['layers'].Count; $L++) {
+        $names = $plan['layers'][$L]
+        for ($p = 0; $p -lt $names.Count; $p++) {
+            $id = [string]$names[$p]
+            if ($tb) { $cx = $x0 + ($w - $names.Count * $cellW) / 2 + $cellW * ($p + 0.5); $cy = $y0 + $cellH * ($L + 0.5) }
+            else { $cx = $x0 + $cellW * ($L + 0.5); $cy = $y0 + ($h - $names.Count * $cellH) / 2 + $cellH * ($p + 0.5) }
+            $label = [string]$rg['nodes'][$id]
+            $plain = Get-Plain $label
+            $sz = 14
+            while ($sz -gt 8 -and ((Measure-Lines $plain $sz ($nw - 12)) * (Get-LineHeight $sz)) -gt ($nh - 6)) { $sz-- }
+            $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $label $sz (Get-Solid '1F2937'))</a:p>"
+            [void]$sb.Append((Get-BoxXml 'Node' ($cx - $nw / 2) ($cy - $nh / 2) $nw $nh $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras))
+            $box[$id] = @{ sid = $script:LastId; x = $cx - $nw / 2; y = $cy - $nh / 2; w = $nw; h = $nh; cx = $cx; cy = $cy }
+        }
+    }
+    $labels = New-Object Text.StringBuilder
+    $edges = @($rg['edges'])
+    for ($i = 0; $i -lt $edges.Count; $i++) {
+        $e = $edges[$i]
+        if ($plan['back'].ContainsKey($i) -and $plan['back'][$i] -eq 2) { continue }
+        $a = $box[[string]$e['a']]; $b = $box[[string]$e['b']]
+        $head = ''; $tail = ''
+        if ($e['arrow'] -eq 'end') { $tail = 'triangle' } elseif ($e['arrow'] -eq 'both') { $head = 'triangle'; $tail = 'triangle' }
+        $la = [int]$plan['layer'][[string]$e['a']]; $lb = [int]$plan['layer'][[string]$e['b']]
+        if ($la -gt $lb) { $t = $a; $a = $b; $b = $t; $t = $head; $head = $tail; $tail = $t }
+        # connection sites of a rectangle: 0 top, 1 left, 2 bottom, 3 right
+        if ($la -ne $lb) {
+            if ($tb) { $s1 = 2; $s2 = 0 } else { $s1 = 3; $s2 = 1 }
+        } elseif ($tb) {
+            if ($a['cx'] -le $b['cx']) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 }
+        } else {
+            if ($a['cy'] -le $b['cy']) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 }
+        }
+        $pt = {
+            param($bx, $site)
+            switch ($site) {
+                0 { return @(($bx['x'] + $bx['w'] / 2), $bx['y']) }
+                1 { return @($bx['x'], ($bx['y'] + $bx['h'] / 2)) }
+                2 { return @(($bx['x'] + $bx['w'] / 2), ($bx['y'] + $bx['h'])) }
+                default { return @(($bx['x'] + $bx['w']), ($bx['y'] + $bx['h'] / 2)) }
+            }
+        }
+        $p1 = & $pt $a $s1; $p2 = & $pt $b $s2
+        $flip = ''
+        if ($p2[0] -lt $p1[0] - 0.01) { $flip += ' flipH="1"' }
+        if ($p2[1] -lt $p1[1] - 0.01) { $flip += ' flipV="1"' }
+        $ln = '<a:ln w="15875"><a:solidFill><a:srgbClr val="4B5563"/></a:solidFill>'
+        if ($e['dashed']) { $ln += '<a:prstDash val="dash"/>' }
+        if ($head) { $ln += "<a:headEnd type=`"$head`"/>" }
+        if ($tail) { $ln += "<a:tailEnd type=`"$tail`"/>" }
+        $ln += '</a:ln>'
+        $id = Next-Id; $script:Stat.connectors++
+        [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Connector $id`"/><p:cNvCxnSpPr><a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/><a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
+        [void]$sb.Append("<p:spPr>$(Get-Xfrm ([Math]::Min($p1[0], $p2[0])) ([Math]::Min($p1[1], $p2[1])) ([Math]::Abs($p2[0] - $p1[0])) ([Math]::Abs($p2[1] - $p1[1])) 'a:xfrm' $flip)<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom>$ln</p:spPr></p:cxnSp>")
+        if ($e['label']) {
+            $lt = Get-Plain ([string]$e['label'])
+            $lw = (Measure-Width $lt 11) + 12; $lh = (Get-LineHeight 11) + 4
+            $mx = ($p1[0] + $p2[0]) / 2; $my = ($p1[1] + $p2[1]) / 2
+            $lid = Next-Id; $script:Stat.shapes++
+            [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($mx - $lw / 2) ($my - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
+            [void]$labels.Append("<p:txBody><a:bodyPr wrap=`"none`" lIns=`"$(E 4)`" tIns=`"$(E 1)`" rIns=`"$(E 4)`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"ctr`"/><a:lstStyle/><a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml ([string]$e['label']) 11 (Get-Solid '4B5563'))</a:p></p:txBody></p:sp>")
+        }
+    }
+    return $sb.ToString() + $labels.ToString()
+}
+
+function Get-RegionXml($pl, [double]$s) {
+    switch ([string]$pl['rg']['t']) {
+        'text' { return Get-TextXml $pl $s }
+        'table' { return Get-TableXml $pl $s }
+        'cards' { return Get-CardsXml $pl $s }
+        'code' { return Get-CodeXml $pl $s }
+        'quote' { return Get-QuoteXml $pl $s }
+        'image' { return Get-ImageXml $pl }
+        'diagram' { return Get-DiagramXml $pl }
+    }
+    return ''
+}
+function Get-RegionLabel($rg) {
+    switch ([string]$rg['t']) {
+        'text' { return "text($($rg['paras'].Count))" }
+        'table' { return "table($($rg['rows'].Count + 1)x$([Math]::Max(1, @($rg['head']).Count)))" }
+        'cards' { return "cards($($rg['cards'].Count))" }
+        'code' { return "code($($rg['lines'].Count))" }
+        'quote' { return 'callout' }
+        'image' { return 'picture' }
+        'diagram' { return "diagram($($rg['nodes'].Count) nodes, $($rg['edges'].Count) links)" }
+    }
+    return [string]$rg['t']
+}
+
+# ------------------------------------------------------------------------------------------
+# 9. pages
+# ------------------------------------------------------------------------------------------
+$LAYOUT_NAMES = @('', 'Title Slide', 'Section Header', 'Title and Content', 'Two Content', 'Title Only', 'Blank')
+$pages = New-List
+
+function Get-TitleSpXml([string]$Title, [string]$PhAttr, [double]$Width, $Sizes, [int]$Line) {
+    $plain = Get-Plain $Title
+    $pick = 0
+    foreach ($sz in $Sizes) { if ((Measure-Lines $plain $sz ($Width - 14.4) $true) -le 1) { $pick = $sz; break } }
+    if ($pick -eq 0) {
+        $pick = $Sizes[$Sizes.Count - 1]
+        if ((Measure-Lines $plain $pick ($Width - 14.4) $true) -gt 2) { Add-Warning $Line 'the slide title needs more than two lines; shorten it.' }
+    }
+    $szAttr = $(if ($pick -eq $Sizes[0]) { 0 } else { $pick })
+    $id = Next-Id; $script:Stat.placeholders++
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Title $id`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph $PhAttr/></p:nvPr></p:nvSpPr><p:spPr/>" +
+        "<p:txBody><a:bodyPr/><a:lstStyle/><a:p>$(Get-RunsXml $Title $szAttr)</a:p></p:txBody></p:sp>"
+}
+function Get-NoteParas($Lines) {
+    $out = New-List; $buf = ''
+    foreach ($l in @($Lines)) {
+        if (-not ([string]$l).Trim()) { if ($buf) { [void]$out.Add($buf); $buf = '' }; continue }
+        $buf = $(if ($buf) { $buf + ' ' + ([string]$l).Trim() } else { ([string]$l).Trim() })
+    }
+    if ($buf) { [void]$out.Add($buf) }
+    return , $out
+}
+function Add-Page([int]$Layout, [string]$Body, $Slide, [string]$Title, [string]$Desc, [bool]$WithNotes) {
+    $xml = $XMLHEAD + "<p:sld $NSDECL><p:cSld><p:spTree>$GRP$Body</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+    $notes = $(if ($WithNotes) { Get-NoteParas $Slide['notes'] } else { New-List })
+    if ($notes.Count -gt 0) { $script:Stat.notes++ }
+    [void]$pages.Add(@{ layout = $Layout; xml = $xml; rels = $script:Rels; notes = $notes; title = $Title })
+    $script:Stat.slides++
+    Write-Host ("slide {0,-3}: [{1}] {2}{3}" -f $pages.Count, $LAYOUT_NAMES[$Layout], $(if ($Title) { '"' + (Get-Plain $Title) + '" ' } else { '' }), $Desc)
+}
+function Start-Page { $script:Sid = 1; $script:Rels = New-List; $script:PageNo = $pages.Count + 1 }
+
+function Add-CoverPage($Slide, [string]$Kind) {
+    Start-Page
+    $sub = New-List
+    foreach ($b in $Slide['blocks']) { if ($b['t'] -eq 'para') { [void]$sub.Add([string]$b['text']) } }
+    if ($Kind -eq 'title') {
+        $body = Get-TitleSpXml ([string]$Slide['title']) 'type="ctrTitle"' 816 @(40, 34, 30) ([int]$Slide['line'])
+        $layout = 1; $phAttr = 'type="subTitle" idx="1"'
+    } else {
+        $body = Get-TitleSpXml ([string]$Slide['title']) 'type="title"' 816 @(34, 30, 26) ([int]$Slide['line'])
+        $layout = 2; $phAttr = 'type="body" idx="1"'
+    }
+    if ($sub.Count -gt 0) {
+        $id = Next-Id; $script:Stat.placeholders++
+        $ps = ''
+        foreach ($t in $sub) { $ps += '<a:p>' + (Get-RunsXml $t 0) + '</a:p>' }
+        $body += "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Subtitle $id`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph $phAttr/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>$ps</p:txBody></p:sp>"
+    }
+    Add-Page $layout $body $Slide ([string]$Slide['title']) '' $true
+}
+
+function Add-ContentPages($Slide) {
+    $script:PageNo = $pages.Count + 1
+    $regs = Get-Regions $Slide
+    $titled = [bool]([string]$Slide['title']).Trim()
+    $top = $(if ($titled) { $TOP } else { $TOP_NOTITLE })
+    $H = $BOTTOM - $top
+    $plans = New-List     # each: @{ placed; s }
+
+    # cards that hold too much text to sit side by side become headed paragraphs
+    $kept = New-List; $unrolled = $false
+    foreach ($rg in $regs) {
+        if ($rg['t'] -eq 'cards' -and -not (Test-Fit @($rg) $CW $H $MINSCALE)) {
+            $unrolled = $true
+            $tx = $(if ($kept.Count -gt 0 -and $kept[$kept.Count - 1]['t'] -eq 'text') { $kept[$kept.Count - 1] } else { $null })
+            if ($null -eq $tx) { $tx = @{ t = 'text'; paras = (New-List); line = $rg['line']; _m = @{} }; [void]$kept.Add($tx) }
+            foreach ($c in $rg['cards']) {
+                [void]$tx['paras'].Add(@{ t = 'para'; kind = 'h'; lvl = 0; text = $c['title']; line = $c['line'] })
+                foreach ($p in $c['paras']) { [void]$tx['paras'].Add($p) }
+            }
+            $tx['_m'] = @{}
+        } else { [void]$kept.Add($rg) }
+    }
+    if ($unrolled) {
+        $regs = $kept
+        Add-Warning ([int]$Slide['line']) 'the ### blocks hold too much text to sit side by side as cards; they were written as headed paragraphs. Keep each card to a few short lines.'
+    }
+
+    $layoutAsk = [string]$Slide['layout']
+    $two = $false
+    if ($layoutAsk -match '^(two|2)[-_ ]?col' -and $regs.Count -ge 2) { $two = $true }
+    elseif (-not $layoutAsk -and $regs.Count -eq 2) {
+        $kinds = @([string]$regs[0]['t'], [string]$regs[1]['t'])
+        if (($kinds -contains 'text') -and ($kinds -contains 'image')) {
+            $im = $(if ($kinds[0] -eq 'image') { $regs[0] } else { $regs[1] })
+            if ($im['side'] -notin @('full', 'top', 'bottom', 'below', 'above')) { $two = $true }
+        }
+    }
+    if ($two) {
+        $left = New-List; $right = New-List
+        if ($regs.Count -eq 2) {
+            $a = $regs[0]; $b = $regs[1]
+            $swap = $false
+            if ($a['t'] -eq 'image' -and $b['t'] -ne 'image' -and $a['side'] -ne 'left') { $swap = $true }
+            if ($b['t'] -eq 'image' -and $a['t'] -ne 'image' -and $b['side'] -eq 'left') { $swap = $true }
+            if ($swap) { [void]$left.Add($b); [void]$right.Add($a) } else { [void]$left.Add($a); [void]$right.Add($b) }
+        } else {
+            $half = [int][Math]::Ceiling($regs.Count / 2.0)
+            for ($i = 0; $i -lt $regs.Count; $i++) { if ($i -lt $half) { [void]$left.Add($regs[$i]) } else { [void]$right.Add($regs[$i]) } }
+        }
+        foreach ($rg in $regs) { if ($rg['t'] -eq 'image') { $rg['incol'] = 1 } }
+        $colGap = 24.0
+        $lw = ($CW - $colGap) / 2
+        if ($left.Count -eq 1 -and $right.Count -eq 1) {
+            $im = $null; $imLeft = $false
+            if ($left[0]['t'] -eq 'image') { $im = $left[0]; $imLeft = $true } elseif ($right[0]['t'] -eq 'image') { $im = $right[0] }
+            if ($null -ne $im -and [double]$im['width'] -gt 0) {
+                $iw = ($CW - $colGap) * [Math]::Max(25.0, [Math]::Min(65.0, [double]$im['width'])) / 100.0
+                $lw = $(if ($imLeft) { $iw } else { $CW - $colGap - $iw })
+            }
+        }
+        $rw = $CW - $colGap - $lw
+        $pick = 0.0
+        foreach ($s in $SCALES) { if ((Test-Fit @($left) $lw $H $s) -and (Test-Fit @($right) $rw $H $s)) { $pick = $s; break } }
+        if ($pick -gt 0) {
+            $placed = New-List
+            foreach ($pl in (Set-Stack @($left) $MX $top $lw $H $pick)) { $pl['col'] = 1; [void]$placed.Add($pl) }
+            foreach ($pl in (Set-Stack @($right) ($MX + $lw + $colGap) $top $rw $H $pick)) { $pl['col'] = 2; [void]$placed.Add($pl) }
+            [void]$plans.Add(@{ placed = $placed; s = $pick })
+        } else {
+            foreach ($rg in $regs) { if ($rg.ContainsKey('incol')) { $rg.Remove('incol'); $rg['_m'] = @{} } }
+            Add-Warning ([int]$Slide['line']) 'the two columns do not fit side by side; the content was stacked instead. Shorten the text or use a smaller picture.'
+        }
+    }
+    if ($plans.Count -eq 0) {
+        if ($regs.Count -eq 0) { [void]$plans.Add(@{ placed = (New-List); s = 1.0 }) }
+        else {
+            foreach ($pg in (Split-Pages $regs $CW $H)) { [void]$plans.Add(@{ placed = (Set-Stack $pg['regs'] $MX $top $CW $H $pg['s']); s = $pg['s'] }) }
+        }
+    }
+    if ($plans.Count -gt 1) {
+        Add-Warning ([int]$Slide['line']) "the content of this slide does not fit on one slide; it was split into $($plans.Count) slides. Shorten it or regroup it to keep one slide."
+    }
+    $n = 0
+    foreach ($plan in $plans) {
+        $n++
+        Start-Page
+        $title = [string]$Slide['title']
+        if ($n -gt 1 -and $titled) { $title = "$title ($n)" }
+        $body = ''
+        if ($titled) { $body = Get-TitleSpXml $title 'type="title"' $CW @(28, 24, 22) ([int]$Slide['line']) }
+        $script:PhNext = $(if ($titled) { 1 } else { 0 })
+        $parts = New-List; $labels = New-List
+        foreach ($pl in $plan['placed']) { [void]$parts.Add((Get-RegionXml $pl $plan['s'])); [void]$labels.Add((Get-RegionLabel $pl['rg'])) }
+        $phUsed = $(if (-not $titled) { 0 } elseif ($script:PhNext -eq 1) { 0 } elseif ($script:PhNext -eq 2) { 1 } else { 2 })
+        $layout = $(if (-not $titled) { 6 } elseif ($phUsed -eq 0) { 5 } elseif ($phUsed -eq 1) { 3 } else { 4 })
+        $joined = ($parts -join '')
+        $joined = $joined.Replace('PHATTR1', $(if ($layout -eq 4) { 'sz="half" idx="1"' } else { 'idx="1"' })).Replace('PHATTR2', 'sz="half" idx="2"')
+        $desc = ($labels -join ' + ')
+        if ($plan['s'] -ne 1.0) { $desc += " scale=$($plan['s'])" }
+        Add-Page $layout ($body + $joined) $Slide $title $desc ($n -eq 1)
+    }
+}
+
+for ($si = 0; $si -lt $deck['slides'].Count; $si++) {
+    $sl = $deck['slides'][$si]
+    $kind = [string]$sl['kind']
+    if (-not $kind) {
+        $kind = 'content'
+        if ([int]$sl['h'] -eq 1) {
+            $plainOnly = $true
+            foreach ($b in $sl['blocks']) { if ($b['t'] -ne 'para' -or $b['kind'] -ne 'p') { $plainOnly = $false; break } }
+            if ($plainOnly) { $kind = $(if ($pages.Count -eq 0) { 'title' } else { 'section' }) }
+        }
+    }
+    if ($kind -in @('title', 'section') -and ([string]$sl['title']).Trim()) { Add-CoverPage $sl $kind } else { Add-ContentPages $sl }
+}
+$script:PageNo = 0
+if ($pages.Count -eq 0) { Stop-Run 3 'The deck file produced no slides.' }
+
+if ($Check) {
+    Write-Host ("RESULT: OK check-only slides={0} placeholders={1} tables={2} pictures={3} shapes={4} connectors={5} notes={6} warnings={7}" -f $pages.Count, $script:Stat.placeholders, $script:Stat.tables, $script:Stat.pictures, $script:Stat.shapes, $script:Stat.connectors, $script:Stat.notes, $script:Warnings.Count)
+    exit 0
+}
+
+# ------------------------------------------------------------------------------------------
+# 10. theme, master, layouts, notes master
+# ------------------------------------------------------------------------------------------
+function Get-ThemeXml([string]$Name) {
+    return $XMLHEAD + "<a:theme xmlns:a=`"$NS_A`" name=`"$Name`"><a:themeElements>" +
+    "<a:clrScheme name=`"$Name`"><a:dk1><a:sysClr val=`"windowText`" lastClr=`"000000`"/></a:dk1><a:lt1><a:sysClr val=`"window`" lastClr=`"FFFFFF`"/></a:lt1>" +
+    "<a:dk2><a:srgbClr val=`"44546A`"/></a:dk2><a:lt2><a:srgbClr val=`"E7E6E6`"/></a:lt2><a:accent1><a:srgbClr val=`"$Accent`"/></a:accent1><a:accent2><a:srgbClr val=`"ED7D31`"/></a:accent2>" +
+    '<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6>' +
+    '<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme>' +
+    "<a:fontScheme name=`"$Name`"><a:majorFont><a:latin typeface=`"$fontX`"/><a:ea typeface=`"$fontX`"/><a:cs typeface=`"`"/></a:majorFont>" +
+    "<a:minorFont><a:latin typeface=`"$fontX`"/><a:ea typeface=`"$fontX`"/><a:cs typeface=`"`"/></a:minorFont></a:fontScheme>" +
+    "<a:fmtScheme name=`"$Name`"><a:fillStyleLst><a:solidFill><a:schemeClr val=`"phClr`"/></a:solidFill><a:solidFill><a:schemeClr val=`"phClr`"/></a:solidFill><a:solidFill><a:schemeClr val=`"phClr`"/></a:solidFill></a:fillStyleLst>" +
+    '<a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>' +
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>' +
+    '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>' +
+    '</a:fmtScheme></a:themeElements></a:theme>'
+}
+function Get-PhXml([int]$Id, [string]$Name, [string]$PhAttr, [string]$SpPr, [string]$Prompt, [string]$BodyPr = '<a:bodyPr/>', [string]$LstStyle = '<a:lstStyle/>') {
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$Id`" name=`"$Name`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph $PhAttr/></p:nvPr></p:nvSpPr><p:spPr>$SpPr</p:spPr>" +
+        "<p:txBody>$BodyPr$LstStyle<a:p><a:r><a:rPr lang=`"en-US`"/><a:t>$Prompt</a:t></a:r></a:p></p:txBody></p:sp>"
+}
+function Get-DecoXml([int]$Id, [string]$Name, [double]$x, [double]$y, [double]$w, [double]$h, [string]$FillXml) {
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$Id`" name=`"$Name`"/><p:cNvSpPr/><p:nvPr userDrawn=`"1`"/></p:nvSpPr><p:spPr>$(Get-Xfrm $x $y $w $h)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FillXml<a:ln><a:noFill/></a:ln></p:spPr>" +
+        '<p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>'
+}
+$CLRMAP = '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+$FACE = "<a:latin typeface=`"$fontX`"/><a:ea typeface=`"$fontX`"/><a:cs typeface=`"+mn-cs`"/>"
+$PPR_BASE = 'defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"'
+
+$bodyLv = ''
+$bulChars = @('&#8226;', '&#8211;', '&#8226;')
+$lvlSizes = @(2000, 1700, 1500)
+for ($i = 0; $i -lt 9; $i++) {
+    $j = [Math]::Min($i, 2)
+    $bef = $(if ($i -eq 0) { 700 } else { 300 })
+    $bodyLv += "<a:lvl$($i + 1)pPr marL=`"$(E (20 + 24 * $i))`" indent=`"$(E (-20))`" algn=`"l`" $PPR_BASE><a:lnSpc><a:spcPct val=`"100000`"/></a:lnSpc><a:spcBef><a:spcPts val=`"$bef`"/></a:spcBef>" +
+        "<a:buClr><a:schemeClr val=`"accent1`"/></a:buClr><a:buFont typeface=`"Arial`"/><a:buChar char=`"$($bulChars[$j])`"/>" +
+        "<a:defRPr sz=`"$($lvlSizes[$j])`" kern=`"1200`"><a:solidFill><a:schemeClr val=`"tx1`"/></a:solidFill>$FACE</a:defRPr></a:lvl$($i + 1)pPr>"
+}
+$otherLv = ''
+for ($i = 0; $i -lt 9; $i++) {
+    $otherLv += "<a:lvl$($i + 1)pPr marL=`"$(E (36 * $i))`" algn=`"l`" $PPR_BASE><a:defRPr sz=`"1800`" kern=`"1200`"><a:solidFill><a:schemeClr val=`"tx1`"/></a:solidFill>$FACE</a:defRPr></a:lvl$($i + 1)pPr>"
+}
+$titleBodyPr = "<a:bodyPr vert=`"horz`" lIns=`"91440`" tIns=`"45720`" rIns=`"91440`" bIns=`"45720`" rtlCol=`"0`" anchor=`"ctr`"><a:normAutofit/></a:bodyPr>"
+$textBodyPr = "<a:bodyPr vert=`"horz`" lIns=`"91440`" tIns=`"45720`" rIns=`"91440`" bIns=`"45720`" rtlCol=`"0`"><a:normAutofit/></a:bodyPr>"
+$layoutIds = ''
+for ($i = 1; $i -le 6; $i++) { $layoutIds += "<p:sldLayoutId id=`"$(2147483648 + $i)`" r:id=`"rId$i`"/>" }
+$masterXml = $XMLHEAD + "<p:sldMaster $NSDECL><p:cSld><p:bg><p:bgRef idx=`"1001`"><a:schemeClr val=`"bg1`"/></p:bgRef></p:bg><p:spTree>$GRP" +
+    (Get-PhXml 2 'Title Placeholder 1' 'type="title"' (Get-Xfrm $MX 26 $CW 62) 'Click to edit Master title style' $titleBodyPr) +
+    (Get-PhXml 3 'Text Placeholder 2' 'type="body" idx="1"' (Get-Xfrm $MX $TOP $CW ($BOTTOM - $TOP)) 'Click to edit Master text styles' $textBodyPr) +
+    "</p:spTree></p:cSld>$CLRMAP<p:sldLayoutIdLst>$layoutIds</p:sldLayoutIdLst>" +
+    "<p:txStyles><p:titleStyle><a:lvl1pPr algn=`"l`" $PPR_BASE><a:lnSpc><a:spcPct val=`"95000`"/></a:lnSpc><a:spcBef><a:spcPct val=`"0`"/></a:spcBef><a:buNone/>" +
+    "<a:defRPr sz=`"2800`" b=`"1`" kern=`"1200`"><a:solidFill><a:schemeClr val=`"tx1`"/></a:solidFill><a:latin typeface=`"$fontX`"/><a:ea typeface=`"$fontX`"/><a:cs typeface=`"+mj-cs`"/></a:defRPr></a:lvl1pPr></p:titleStyle>" +
+    "<p:bodyStyle>$bodyLv</p:bodyStyle><p:otherStyle><a:defPPr><a:defRPr lang=`"ko-KR`"/></a:defPPr>$otherLv</p:otherStyle></p:txStyles></p:sldMaster>"
+
+function Get-LayoutXml([string]$Type, [string]$Name, [string]$Bg, [string]$Shapes) {
+    return $XMLHEAD + "<p:sldLayout $NSDECL type=`"$Type`" preserve=`"1`"><p:cSld name=`"$Name`">$Bg<p:spTree>$GRP$Shapes</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"
+}
+$ruleDeco = (Get-DecoXml 10 'Rule' $MX 93 $CW 1.5 (Get-Solid 'E5E7EB')) + (Get-DecoXml 11 'Accent' $MX 92 56 3.5 $FILL_ACCENT)
+$titlePh = Get-PhXml 2 'Title 1' 'type="title"' '' 'Click to edit Master title style'
+$whiteLst = { param([int]$Sz, [string]$Extra) return "<a:lstStyle><a:lvl1pPr marL=`"0`" indent=`"0`"$Extra><a:buNone/><a:defRPr sz=`"$Sz`"><a:solidFill><a:schemeClr val=`"bg1`"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>" }
+$layoutXml = @(
+    (Get-LayoutXml 'title' 'Title Slide' '' (
+        (Get-DecoXml 10 'Accent' 72 306 64 5 $FILL_ACCENT) +
+        (Get-PhXml 2 'Title 1' 'type="ctrTitle"' (Get-Xfrm 72 150 816 146) 'Click to edit Master title style' '<a:bodyPr anchor="b"><a:normAutofit/></a:bodyPr>' '<a:lstStyle><a:lvl1pPr algn="l"><a:defRPr sz="4000"/></a:lvl1pPr></a:lstStyle>') +
+        (Get-PhXml 3 'Subtitle 2' 'type="subTitle" idx="1"' (Get-Xfrm 72 324 816 110) 'Click to edit Master subtitle style' '<a:bodyPr><a:normAutofit/></a:bodyPr>' '<a:lstStyle><a:lvl1pPr marL="0" indent="0" algn="l"><a:buNone/><a:defRPr sz="2000"><a:solidFill><a:srgbClr val="6B7280"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>'))),
+    (Get-LayoutXml 'secHead' 'Section Header' "<p:bg><p:bgPr>$FILL_ACCENT<a:effectLst/></p:bgPr></p:bg>" (
+        (Get-PhXml 2 'Title 1' 'type="title"' (Get-Xfrm 72 170 816 120) 'Click to edit Master title style' '<a:bodyPr anchor="b"><a:normAutofit/></a:bodyPr>' ('<a:lstStyle><a:lvl1pPr algn="l"><a:defRPr sz="3400"><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>')) +
+        (Get-PhXml 3 'Text Placeholder 2' 'type="body" idx="1"' (Get-Xfrm 72 300 816 110) 'Click to edit Master text styles' '<a:bodyPr><a:normAutofit/></a:bodyPr>' (& $whiteLst 1800 ' algn="l"')))),
+    (Get-LayoutXml 'obj' 'Title and Content' '' ($ruleDeco + $titlePh + (Get-PhXml 3 'Content Placeholder 2' 'idx="1"' '' 'Click to edit Master text styles'))),
+    (Get-LayoutXml 'twoObj' 'Two Content' '' ($ruleDeco + $titlePh +
+        (Get-PhXml 3 'Content Placeholder 2' 'sz="half" idx="1"' (Get-Xfrm $MX $TOP 420 ($BOTTOM - $TOP)) 'Click to edit Master text styles') +
+        (Get-PhXml 4 'Content Placeholder 3' 'sz="half" idx="2"' (Get-Xfrm 492 $TOP 420 ($BOTTOM - $TOP)) 'Click to edit Master text styles'))),
+    (Get-LayoutXml 'titleOnly' 'Title Only' '' ($ruleDeco + $titlePh)),
+    (Get-LayoutXml 'blank' 'Blank' '' '')
+)
+
+$notesMasterXml = $XMLHEAD + "<p:notesMaster $NSDECL><p:cSld><p:bg><p:bgRef idx=`"1001`"><a:schemeClr val=`"bg1`"/></p:bgRef></p:bg><p:spTree>$GRP" +
+    "<p:sp><p:nvSpPr><p:cNvPr id=`"2`" name=`"Slide Image Placeholder 1`"/><p:cNvSpPr><a:spLocks noGrp=`"1`" noRot=`"1`" noChangeAspect=`"1`"/></p:cNvSpPr><p:nvPr><p:ph type=`"sldImg`" idx=`"2`"/></p:nvPr></p:nvSpPr>" +
+    "<p:spPr>$(Get-Xfrm 54 90 432 243)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom><a:noFill/><a:ln w=`"12700`"><a:solidFill><a:prstClr val=`"black`"/></a:solidFill></a:ln></p:spPr></p:sp>" +
+    (Get-PhXml 3 'Notes Placeholder 2' 'type="body" sz="quarter" idx="3"' ((Get-Xfrm 54 346.5 432 283.5) + '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>') 'Click to edit Master text styles') +
+    "</p:spTree></p:cSld>$CLRMAP<p:notesStyle><a:lvl1pPr marL=`"0`" algn=`"l`" $PPR_BASE><a:defRPr sz=`"1200`" kern=`"1200`"><a:solidFill><a:schemeClr val=`"tx1`"/></a:solidFill>$FACE</a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>"
+function Get-NotesXml($Paras) {
+    $ps = ''
+    foreach ($t in $Paras) { $ps += '<a:p>' + (Get-RunsXml ([string]$t) 0) + '</a:p>' }
+    return $XMLHEAD + "<p:notes $NSDECL><p:cSld><p:spTree>$GRP" +
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>' +
+        "<p:sp><p:nvSpPr><p:cNvPr id=`"3`" name=`"Notes Placeholder 2`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph type=`"body`" idx=`"1`"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>$ps</p:txBody></p:sp>" +
+        '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>'
+}
+
+$withNotes = ($script:Stat.notes -gt 0)
+$sldIds = New-Object Text.StringBuilder
+for ($i = 0; $i -lt $pages.Count; $i++) { [void]$sldIds.Append("<p:sldId id=`"$(256 + $i)`" r:id=`"rId$(3 + $i)`"/>") }
+$notesRid = 'rId' + (3 + $pages.Count)
+$presXml = $XMLHEAD + "<p:presentation $NSDECL saveSubsetFonts=`"1`"><p:sldMasterIdLst><p:sldMasterId id=`"2147483648`" r:id=`"rId1`"/></p:sldMasterIdLst>" +
+    $(if ($withNotes) { "<p:notesMasterIdLst><p:notesMasterId r:id=`"$notesRid`"/></p:notesMasterIdLst>" } else { '' }) +
+    "<p:sldIdLst>$($sldIds.ToString())</p:sldIdLst><p:sldSz cx=`"12192000`" cy=`"6858000`"/><p:notesSz cx=`"6858000`" cy=`"9144000`"/></p:presentation>"
+
+# ------------------------------------------------------------------------------------------
+# 11. package
+# ------------------------------------------------------------------------------------------
+function New-Uri([string]$s) { return New-Object Uri($s, [UriKind]::Relative) }
+$utf8 = New-Object Text.UTF8Encoding($false)
+function Add-XmlPart($Pkg, [string]$Uri, [string]$ContentType, [string]$Xml) {
+    $part = $Pkg.CreatePart((New-Uri $Uri), $ContentType, [System.IO.Packaging.CompressionOption]::Normal)
+    $bytes = $utf8.GetBytes($Xml)
+    $st = $part.GetStream([IO.FileMode]::Create, [IO.FileAccess]::Write)
+    try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Dispose() }
+    return $part
+}
+$INTERNAL = [System.IO.Packaging.TargetMode]::Internal
+$EXTERNAL = [System.IO.Packaging.TargetMode]::External
+$THEME_CT = 'application/vnd.openxmlformats-officedocument.theme+xml'
+
+$tmpOut = Join-Path ([IO.Path]::GetTempPath()) ('pptx-create-' + [Guid]::NewGuid().ToString('N') + '.pptx')
+try {
+    $pkg = [System.IO.Packaging.Package]::Open($tmpOut, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite)
+    try {
+        $pres = Add-XmlPart $pkg '/ppt/presentation.xml' "$CT.presentation.main+xml" $presXml
+        [void]$pkg.CreateRelationship((New-Uri 'ppt/presentation.xml'), $INTERNAL, "$REL/officeDocument", 'rId1')
+        $master = Add-XmlPart $pkg '/ppt/slideMasters/slideMaster1.xml' "$CT.slideMaster+xml" $masterXml
+        [void](Add-XmlPart $pkg '/ppt/theme/theme1.xml' $THEME_CT (Get-ThemeXml 'pptx-create'))
+        [void]$pres.CreateRelationship((New-Uri 'slideMasters/slideMaster1.xml'), $INTERNAL, "$REL/slideMaster", 'rId1')
+        [void]$pres.CreateRelationship((New-Uri 'theme/theme1.xml'), $INTERNAL, "$REL/theme", 'rId2')
+        for ($i = 1; $i -le 6; $i++) {
+            $lp = Add-XmlPart $pkg "/ppt/slideLayouts/slideLayout$i.xml" "$CT.slideLayout+xml" $layoutXml[$i - 1]
+            [void]$lp.CreateRelationship((New-Uri '../slideMasters/slideMaster1.xml'), $INTERNAL, "$REL/slideMaster", 'rId1')
+            [void]$master.CreateRelationship((New-Uri "../slideLayouts/slideLayout$i.xml"), $INTERNAL, "$REL/slideLayout", "rId$i")
+        }
+        [void]$master.CreateRelationship((New-Uri '../theme/theme1.xml'), $INTERNAL, "$REL/theme", 'rId7')
+        $notesMaster = $null
+        if ($withNotes) {
+            $notesMaster = Add-XmlPart $pkg '/ppt/notesMasters/notesMaster1.xml' "$CT.notesMaster+xml" $notesMasterXml
+            [void](Add-XmlPart $pkg '/ppt/theme/theme2.xml' $THEME_CT (Get-ThemeXml 'pptx-create-notes'))
+            [void]$notesMaster.CreateRelationship((New-Uri '../theme/theme2.xml'), $INTERNAL, "$REL/theme", 'rId1')
+        }
+        foreach ($key in $script:MediaOrder) {
+            $m = $script:Media[$key]
+            $img = $pkg.CreatePart((New-Uri ([string]$m['uri'])), [string]$m['ct'], [System.IO.Packaging.CompressionOption]::NotCompressed)
+            $bytes = [IO.File]::ReadAllBytes([string]$m['file'])
+            $st = $img.GetStream([IO.FileMode]::Create, [IO.FileAccess]::Write)
+            try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Dispose() }
+        }
+        $noteNo = 0
+        for ($i = 0; $i -lt $pages.Count; $i++) {
+            $pg = $pages[$i]; $n = $i + 1
+            $sp = Add-XmlPart $pkg "/ppt/slides/slide$n.xml" "$CT.slide+xml" ([string]$pg['xml'])
+            [void]$sp.CreateRelationship((New-Uri "../slideLayouts/slideLayout$($pg['layout']).xml"), $INTERNAL, "$REL/slideLayout", 'rId1')
+            foreach ($r in $pg['rels']) {
+                if ($r['kind'] -eq 'image') { [void]$sp.CreateRelationship((New-Uri ('..' + ([string]$script:Media[[string]$r['target']]['uri']).Substring(4))), $INTERNAL, "$REL/image", [string]$r['id']) }
+                else { [void]$sp.CreateRelationship((New-Object Uri([string]$r['target'], [UriKind]::Absolute)), $EXTERNAL, "$REL/hyperlink", [string]$r['id']) }
+            }
+            if ($pg['notes'].Count -gt 0) {
+                $noteNo++
+                $np = Add-XmlPart $pkg "/ppt/notesSlides/notesSlide$noteNo.xml" "$CT.notesSlide+xml" (Get-NotesXml $pg['notes'])
+                [void]$np.CreateRelationship((New-Uri '../notesMasters/notesMaster1.xml'), $INTERNAL, "$REL/notesMaster", 'rId1')
+                [void]$np.CreateRelationship((New-Uri "../slides/slide$n.xml"), $INTERNAL, "$REL/slide", 'rId2')
+                [void]$sp.CreateRelationship((New-Uri "../notesSlides/notesSlide$noteNo.xml"), $INTERNAL, "$REL/notesSlide", ('rId' + ($pg['rels'].Count + 2)))
+            }
+            [void]$pres.CreateRelationship((New-Uri "slides/slide$n.xml"), $INTERNAL, "$REL/slide", "rId$(3 + $i)")
+        }
+        if ($withNotes) { [void]$pres.CreateRelationship((New-Uri 'notesMasters/notesMaster1.xml'), $INTERNAL, "$REL/notesMaster", $notesRid) }
+    } finally { $pkg.Close() }
+
+    # self-check: reopen, every XML part must parse, slide count must match
+    $chk = [System.IO.Packaging.Package]::Open($tmpOut, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    try {
+        $slideParts = 0
+        foreach ($part in $chk.GetParts()) {
+            if ($part.ContentType -like '*xml') {
+                $xd = New-Object Xml.XmlDocument
+                $ps = $part.GetStream([IO.FileMode]::Open, [IO.FileAccess]::Read)
+                try { $xd.Load($ps) } catch { throw "self-check: $($part.Uri.OriginalString) is not valid XML: $($_.Exception.Message)" } finally { $ps.Dispose() }
+            }
+            if ($part.Uri.OriginalString -like '/ppt/slides/slide*.xml') { $slideParts++ }
+        }
+        if ($slideParts -ne $pages.Count) { throw "self-check: expected $($pages.Count) slide parts, found $slideParts" }
+    } finally { $chk.Close() }
+
+    Copy-Item -LiteralPath $tmpOut -Destination $OutFile -Force
+} catch {
+    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    Stop-Run 5 ("Could not write the .pptx: " + $_.Exception.Message + " (is the file open in PowerPoint, or the folder read-only?)")
+}
+Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+
+$size = (Get-Item -LiteralPath $OutFile).Length
+Write-Host "output  : $OutFile ($([Math]::Round($size / 1KB)) KB)"
+Write-Host ("RESULT: OK slides={0} placeholders={1} tables={2} pictures={3} shapes={4} connectors={5} notes={6} warnings={7}" -f $pages.Count, $script:Stat.placeholders, $script:Stat.tables, $script:Stat.pictures, $script:Stat.shapes, $script:Stat.connectors, $script:Stat.notes, $script:Warnings.Count)
+exit 0

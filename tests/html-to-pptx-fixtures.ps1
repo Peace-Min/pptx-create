@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  End-to-end checks for skills/html-to-pptx: positive paths on real fixtures and negative paths
+  End-to-end checks for skills/pptx-create/scripts/Convert-HtmlToPptx.ps1: positive paths on real fixtures and negative paths
   that must fail with a specific exit code and message. Needs Edge or Chrome on this PC.
   Outputs go to %TEMP% only. ASCII only (Windows PowerShell 5.1 reads BOM-less files as ANSI).
 #>
@@ -12,8 +12,8 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
-$script = Join-Path $repo 'skills\html-to-pptx\scripts\Convert-HtmlToPptx.ps1'
-$sample = Join-Path $repo 'skills\html-to-pptx\assets\samples\sample-deck.html'
+$script = Join-Path $repo 'skills\pptx-create\scripts\Convert-HtmlToPptx.ps1'
+$sample = Join-Path $repo 'skills\pptx-create\assets\samples\sample-deck.html'
 $fx = Join-Path $repo 'tests\fixtures\html-to-pptx'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('html-to-pptx-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null

@@ -4,14 +4,14 @@
     "name": "Peace-Min"
   },
   "metadata": {
-    "description": "Single-plugin marketplace for the offline HTML-draft to PowerPoint (.pptx) conversion skill."
+    "description": "Single-plugin marketplace for the offline PowerPoint (.pptx) creation skill."
   },
   "plugins": [
     {
       "name": "html-to-pptx",
       "source": "./",
-      "description": "Convert a slide-style HTML draft into a PowerPoint .pptx offline. Renders the HTML in the Edge/Chrome already on the PC (headless) and writes editable PowerPoint objects: shapes for boxes, real tables, groups and text boxes. Windows PowerShell 5.1 only: no Python, Node, Office or internet.",
-      "version": "1.1.1",
+      "description": "Create an editable PowerPoint .pptx offline from anything: notes, brainstorming, a document or a Markdown file. The model writes a content-only Markdown deck; the bundled PowerShell tool does the layout and writes real PowerPoint structures (title and body placeholders, tables, cards, pictures, diagrams with glued connectors, speaker notes). No browser needed. A slide-style HTML draft can also be converted (needs Edge or Chrome). Windows PowerShell 5.1 only: no Python, Node, Office or internet.",
+      "version": "2.0.0",
       "author": {
         "name": "Peace-Min",
         "url": "https://github.com/Peace-Min"
@@ -22,6 +22,7 @@
       "tags": [
         "pptx",
         "powerpoint",
+        "markdown",
         "html",
         "slides",
         "offline",

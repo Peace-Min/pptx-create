@@ -1,10 +1,13 @@
-# html-to-pptx
+# pptx-create
 
-슬라이드 형태의 HTML 시안을 PowerPoint(`.pptx`)로 바꾸는 Claude Code 스킬이다. 폐쇄망 PC에서 **설치 없이** 쓰도록 만들었다.
+메모, 브레인스토밍 내용, 문서, Markdown 파일을 **편집 가능한 PowerPoint(`.pptx`)**로 만드는 Claude Code 스킬이다. 폐쇄망 PC에서 **설치 없이** 쓰도록 만들었다.
 
-- PC에 이미 있는 Edge(또는 Chrome)를 화면 없이 실행해 HTML을 그린다.
-- 결과물은 그림 한 장이 아니다. 카드와 상자는 **PowerPoint 도형**, 표는 **PowerPoint 표**, 글자는 **텍스트 상자**가 되고, 카드는 그룹으로 묶인다. PowerPoint에서 하나씩 선택해 옮기고 고칠 수 있다.
-- Windows PowerShell 5.1과 .NET Framework만 쓴다. Python, Node, Office, 인터넷이 필요 없다.
+- **모델은 내용만 쓴다.** 제목, 목록, 표 같은 내용을 Markdown 덱 파일로 쓰면 도구(`New-Pptx.ps1`)가 배치와 글자 크기를 정하고, 넘치면 장을 나눈다.
+- **결과물은 PowerPoint 고유 구조다.** 제목 틀, 글머리 수준이 든 본문 틀 하나, 진짜 표, 카드 도형, 그림, 상자에 붙은 연결선, 발표자 노트가 들어간다. 그림으로 굽지 않는다.
+- **브라우저가 필요 없다.** Windows PowerShell 5.1과 .NET Framework만 쓴다. Python, Node, Office, 인터넷도 필요 없다.
+- 슬라이드형 HTML을 이미 갖고 있으면 함께 든 HTML 변환기(`Convert-HtmlToPptx.ps1`)를 쓴다. 이 경로만 Edge 또는 Chrome이 필요하다.
+
+저장소와 플러그인 이름은 아직 `html-to-pptx`다. 스킬 이름은 `pptx-create`다.
 
 ## 설치
 
@@ -16,10 +19,10 @@
 /reload-plugins
 ```
 
-설치 뒤에는 "이 html을 ppt로 뽑아줘"처럼 요청하면 모델이 스킬을 스스로 쓴다. 직접 부를 때는 다음과 같다.
+설치 뒤에는 "이 내용으로 ppt 만들어줘"처럼 요청하면 모델이 스킬을 스스로 쓴다. 직접 부를 때는 다음과 같다.
 
 ```text
-/html-to-pptx:html-to-pptx C:\work\시안.html
+/html-to-pptx:pptx-create 이번 분기 실적을 5장으로 정리해줘
 ```
 
 갱신:
@@ -42,44 +45,63 @@
   /reload-plugins
   ```
 
-- **플러그인 설치 없이 사용**: 반입한 폴더에서 Claude Code를 시작하면 `.claude/skills/`의 진입점으로 `/html-to-pptx`가 바로 보인다. 다른 프로젝트에서 쓰려면 `skills/html-to-pptx` 폴더를 그 프로젝트의 `.claude/skills/` 아래나 `~/.claude/skills/` 아래에 복사한다.
+- **플러그인 설치 없이 사용**: 반입한 폴더에서 Claude Code를 시작하면 `.claude/skills/`의 진입점으로 `/pptx-create`가 바로 보인다. 다른 프로젝트에서 쓰려면 `skills/pptx-create` 폴더를 그 프로젝트의 `.claude/skills/` 아래나 `~/.claude/skills/` 아래에 복사한다.
 
-### 3. Claude Code 없이 스크립트만 사용
+### 3. Claude Code 없이 도구만 사용
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File skills\html-to-pptx\scripts\Convert-HtmlToPptx.ps1 -Path C:\work\시안.html
+powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\New-Pptx.ps1 -Path C:\work\보고.md
 ```
+
+## 덱 파일 예시
+
+```markdown
+# 2026년 4분기 실적 보고
+경영지원팀
+
+## 실적 요약
+- 매출은 전년 대비 **12% 증가**했다
+  - 신규 고객 34곳 확보
+- 영업이익률은 8.4%로 목표를 넘었다
+
+Note: 수치는 잠정치다.
+
+## 부문별 실적
+| 부문 | 매출(억 원) | 전년 대비 |
+|---|---|---|
+| 방산 | 1,240 | +12% |
+| 통신 | 860 | +4% |
+```
+
+`#`은 표지, `##`은 슬라이드 한 장, 목록은 본문 틀, 표는 PowerPoint 표, `Note:`는 발표자 노트가 된다. 카드, 그림, 도식까지 든 전체 문법은 [덱 파일 문법](skills/pptx-create/references/deck-markdown.md)에 있다.
 
 ## 요구 사항
 
-- Windows 10 또는 11, Windows PowerShell 5.1 이상.
-- Edge 또는 Chrome. Windows 10, 11에는 Edge가 기본으로 들어 있다.
+- Windows 10 또는 11, Windows PowerShell 5.1 이상(언어 모드가 `FullLanguage`여야 한다).
 - 결과 파일을 여는 PC에만 PowerPoint가 있으면 된다.
+- HTML 변환기를 쓸 때만 Edge 또는 Chrome.
 
 ## 첫 실행 점검
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File skills\html-to-pptx\scripts\Convert-HtmlToPptx.ps1 -Path skills\html-to-pptx\assets\samples\sample-deck.html -OutFile "$env:TEMP\sample-deck.pptx"
+powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\New-Pptx.ps1 -Path skills\pptx-create\assets\samples\sample-deck.md -OutFile "$env:TEMP\sample-deck.pptx"
 ```
 
-`RESULT: OK mode=native slides=4`가 나오고 PowerPoint에서 4장이 열리며, 3번 슬라이드의 카드와 표가 선택되고 움직이면 정상이다.
-
-## 변환 방식 세 가지
-
-| `-Mode` | 결과 | 쓸 때 |
-|---|---|---|
-| `native` (기본) | 도형, 표, 그룹, 텍스트 상자, 필요한 곳만 그림 개체 | 변환한 뒤 PowerPoint에서 계속 편집할 때 |
-| `hybrid` | 슬라이드 전체 배경 그림 + 글자만 텍스트 상자 | 모양이 HTML과 꼭 같아야 하고 글자만 고치면 될 때 |
-| `image` | 슬라이드 그림만 | 편집이 필요 없을 때 |
+`RESULT: OK slides=8 ... warnings=0`이 나오고 PowerPoint에서 8장이 열리면 정상이다. PowerPoint에서 볼 것은 [QA 문서](docs/wiki/pptx-create-qa.md)의 "PowerPoint 인수 점검"에 있다.
 
 ## 알아 둘 한계
 
-- **`<svg>`, `<img>`, `::before`와 `::after` 장식은 그림 개체다.** 옮기고 지울 수 있지만 안의 글자는 못 고친다.
-- **옮겨지지 않는 CSS가 있다.** 회전, 원형 그라데이션, 안쪽 그림자, `clip-path`, 모서리마다 다른 둥글기다. 이때는 `-Mode hybrid`를 쓴다.
-- **문서형 HTML**(세로로 긴 보고서)은 그대로 넣으면 경고가 나온다. 1280x720 슬라이드로 다시 배치한 사본을 변환해야 한다.
-- **Microsoft PowerPoint에서 여는 시험은 아직 하지 않았다.** 개발 PC에서는 LibreOffice로만 확인했다.
+- **모양은 도구가 정한 배치 안에서만 나온다.** 자유로운 디자인이 필요하면 HTML 경로를 쓴다.
+- **기본 모양은 한 가지다.** 흰 바탕에 강조색 하나다. 회사 템플릿은 아직 받지 않는다.
+- **이미 있는 `.pptx`를 고치거나 이어 붙이지 못한다.** 새로 만들기만 한다.
+- **PowerPoint 차트 개체, 애니메이션은 만들지 않는다.**
+- **Microsoft PowerPoint에서 여는 시험은 개발 PC에서 하지 못했다.** LibreOffice와 python-pptx로만 확인했다.
 
-자세한 사용법, 옵션, 동작 원리, 검증 상태는 [docs/usage.md](docs/usage.md)에 있다. HTML 작성 규칙은 [html-authoring-rules.md](skills/html-to-pptx/references/html-authoring-rules.md)에 있다.
+## 문서
+
+- [기획서](docs/pptx-create-plan.md): 목표, 범위, 구조, 결정과 이유.
+- [위키](docs/wiki/pptx-create-home.md): 개요, [덱 파일 형식](docs/wiki/pptx-create-deck-format.md), [QA](docs/wiki/pptx-create-qa.md), [내부망 적용](docs/wiki/pptx-create-internal-network.md).
+- [사용 가이드](docs/usage.md): 도구 두 개의 옵션과 종료 코드.
 
 ## 구성
 
@@ -87,19 +109,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\html-to-pptx\scripts\
 .claude-plugin/
   marketplace.json      # 마켓플레이스 정의 (플러그인 1개)
   plugin.json           # 플러그인 정의
-skills/html-to-pptx/
+skills/pptx-create/
   SKILL.md              # 스킬 계약
-  scripts/              # Convert-HtmlToPptx.ps1, extract-layout.js
-  references/           # HTML 작성 규칙
-  assets/samples/       # 자가 시험용 샘플 덱
-.claude/skills/html-to-pptx/SKILL.md   # 클론한 폴더에서 바로 쓰는 진입점
-tests/                  # 양성과 음성 경로 시험, 시험용 HTML
-docs/usage.md           # 사용 가이드
+  scripts/              # New-Pptx.ps1, Convert-HtmlToPptx.ps1, extract-layout.js
+  references/           # 덱 파일 문법, HTML 경로, HTML 작성 규칙
+  assets/samples/       # 샘플 덱 (md, html)
+.claude/skills/pptx-create/SKILL.md   # 클론한 폴더에서 바로 쓰는 진입점
+tests/                  # 도구 두 개의 양성과 음성 경로 시험, 시험용 파일
+docs/                   # 기획서, 사용 가이드, 위키
 ```
 
 ## 검증
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\pptx-create-fixtures.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\html-to-pptx-fixtures.ps1
 claude plugin validate .
 ```

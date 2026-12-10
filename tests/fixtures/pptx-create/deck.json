@@ -1,0 +1,32 @@
+{
+  "meta": { "accent": "#7C3AED" },
+  "slides": [
+    { "type": "title", "title": "JSON 입력 시험", "subtitle": ["개발팀", "2026년 12월"] },
+    {
+      "title": "목록과 표",
+      "notes": "JSON으로 넣은 발표자 노트",
+      "blocks": [
+        { "type": "bullets", "items": ["첫째", { "text": "둘째", "items": ["둘째의 하위", "또 하나"] }, "셋째"] },
+        { "type": "table", "header": ["항목", "값"], "rows": [["가", 10], ["나", 20]], "align": ["left", "right"] }
+      ]
+    },
+    {
+      "title": "카드",
+      "blocks": [
+        { "type": "cards", "cards": [
+          { "title": "빠름", "text": "브라우저를 띄우지 않는다." },
+          { "title": "편집 가능", "bullets": ["제목 틀", "본문 틀", "표"] }
+        ] }
+      ]
+    },
+    {
+      "title": "도식",
+      "blocks": [
+        { "type": "diagram", "direction": "LR",
+          "nodes": [{ "id": "a", "label": "입력" }, { "id": "b", "label": "변환" }, { "id": "c", "label": "출력" }],
+          "edges": [{ "from": "a", "to": "b" }, { "from": "b", "to": "c", "label": "pptx", "style": "dashed" }] }
+      ]
+    },
+    { "type": "section", "title": "끝" }
+  ]
+}
