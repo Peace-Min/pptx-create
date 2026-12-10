@@ -103,9 +103,15 @@ function New-Slide([int]$H, [string]$Title, [int]$Line) {
 $script:ArrowRx = New-Object Text.RegularExpressions.Regex('\s*(?<ar><-+>|<=+>|-\.+->?|=+>|-+>|-{2,}|\u2192|\u2194)\s*(?:\|(?<lb>[^|]*)\|\s*)?')
 $script:NodeRx = New-Object Text.RegularExpressions.Regex('^\s*(?<id>[^\[\(\{]+?)\s*(?:\(\[|\[\(|\[\[|\(\(|\{\{|\[|\(|\{)\s*"?(?<lb>.*?)"?\s*(?:\]\)|\)\]|\]\]|\)\)|\}\}|\]|\)|\})\s*$')
 
-function Add-DiagramNode($Dg, [string]$Token) {
+function Add-DiagramNode($Dg, [string]$Token, [int]$Ln = 0, [string]$Role = '') {
     $t = $Token.Trim().TrimEnd(';').Trim()
     if (-not $t) { return $null }
+    # [*] is the start (as a source) or the end (as a target) of a state machine
+    if ($t -eq '[*]') {
+        $id = $(if ($Role -eq 'src') { '[*]start' } else { '[*]end' })
+        if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = ''; $Dg['kinds'][$id] = $(if ($Role -eq 'src') { 'start' } else { 'end' }); $Dg['nline'][$id] = $Ln }
+        return $id
+    }
     $id = $t; $label = $t
     $m = $script:NodeRx.Match($t)
     if ($m.Success) {
@@ -113,24 +119,55 @@ function Add-DiagramNode($Dg, [string]$Token) {
         if ($label -ne $id -and $id -notmatch '^[A-Za-z0-9_.\-]+$') { $Dg['subs'][$id] = $label.Trim('"'); $label = $id }
     }
     $label = $label.Trim('"')
-    if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = $label }
+    if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = $label; $Dg['nline'][$id] = $Ln }
     elseif ($m.Success) { $Dg['nodes'][$id] = $label }
     return $id
 }
 
+# Mermaid writes a link label in the middle of the arrow: A -- text --> B, A -. text .-> B, A == text ==> B
+function Repair-ArrowText([string]$s) {
+    $s = [regex]::Replace($s, '(?<=[^\s-])\s*--\s+(?<t>[^\s|>-][^|>]*?)\s+-->', ' -->|${t}| ')
+    $s = [regex]::Replace($s, '(?<=\S)\s*-\.\s+(?<t>[^|>]+?)\s+\.->', ' -.->|${t}| ')
+    $s = [regex]::Replace($s, '(?<=\S)\s*==\s+(?<t>[^|>=]+?)\s+==>', ' ==>|${t}| ')
+    return $s
+}
+
 function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
-    $dg = @{ t = 'diagram'; dir = 'LR'; nodes = (New-Object System.Collections.Specialized.OrderedDictionary); edges = (New-List); subs = @{}; line = $Line }
-    foreach ($raw in $Lines) {
+    $dg = @{ t = 'diagram'; dir = 'LR'; nodes = (New-Object System.Collections.Specialized.OrderedDictionary); edges = (New-List); subs = @{}; kinds = @{}; nline = @{}; line = $Line }
+    $inNote = $false; $warned = @{}
+    for ($li = 0; $li -lt $Lines.Count; $li++) {
+        $raw = [string]$Lines[$li]; $ln = $Line + 1 + $li
         $s = $raw.Trim()
         if (-not $s) { continue }
-        if ($s -match '^(%%|//|subgraph\b|end\s*;?$|classDef\b|class\b|style\b|linkStyle\b|click\b)') { continue }
+        if ($inNote) { if ($s -match '^end\s+note\b') { $inNote = $false }; continue }
+        if ($s -match '^(%%|//|subgraph\b|end\s*;?$|classDef\b|class\b|style\b|linkStyle\b|click\b|stateDiagram(-v2)?\b|title\b|accTitle\b|accDescr\b|\}\s*$)') { continue }
+        if ($s -match '^note\b') {
+            if ($s -notmatch ':') { $inNote = $true }
+            if (-not $warned.ContainsKey('note')) { Add-Warning $ln 'notes inside a diagram are not drawn. Put the note text on the slide as a sentence or in Note: speaker notes.'; $warned['note'] = 1 }
+            continue
+        }
+        if ($s -match '^state\s+"(?<lb>[^"]+)"\s+as\s+(?<id>[^\s{]+)') { $id = $Matches['id']; $dg['nodes'][$id] = $Matches['lb']; if (-not $dg['nline'].ContainsKey($id)) { $dg['nline'][$id] = $ln }; continue }
+        if ($s -match '^state\s+(?<id>[^\s{]+)\s*\{') {
+            if (-not $warned.ContainsKey('nest')) { Add-Warning $ln 'a state inside a state is drawn flat: the inner states become ordinary boxes.'; $warned['nest'] = 1 }
+            continue
+        }
+        if ($s -match '^state\s+(?<id>[^\s{<]+)\s*(<<\w+>>)?\s*$') { [void](Add-DiagramNode $dg $Matches['id'] $ln); continue }
         if ($s -match '^(?:direction\s*[:=]?\s*|graph\s+|flowchart\s+)(LR|RL|TB|TD|BT)\b') {
             $dg['dir'] = $(if ($Matches[1] -in @('LR', 'RL')) { 'LR' } else { 'TB' })
             continue
         }
         if ($s -match '^(graph|flowchart)\s*;?$') { continue }
+        $s = Repair-ArrowText $s
         $ms = $script:ArrowRx.Matches($s)
-        if ($ms.Count -eq 0) { [void](Add-DiagramNode $dg $s); continue }
+        if ($ms.Count -eq 0) {
+            # "Name : what it does" describes a state (Mermaid state diagram)
+            if ($s -match '^(?<id>[^:\[\]\(\)]+?)\s*:\s+(?<d>.+)$' -or $s -match '^(?<id>[A-Za-z0-9_.\-]+)\s*:\s+(?<d>.+)$') {
+                $id = Add-DiagramNode $dg $Matches['id'] $ln
+                $dg['subs'][$id] = $Matches['d'].Trim()
+                continue
+            }
+            [void](Add-DiagramNode $dg $s $ln); continue
+        }
         $tokens = New-List; $arrows = New-List; $pos = 0
         foreach ($m in $ms) {
             [void]$tokens.Add($s.Substring($pos, $m.Index - $pos))
@@ -147,9 +184,9 @@ function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
             elseif ($ch -eq ':' -and $depth -eq 0 -and [char]::IsWhiteSpace($last[$ci + 1])) { $tail = $last.Substring($ci + 1).Trim(); $last = $last.Substring(0, $ci); break }
         }
         [void]$tokens.Add($last)
-        $prev = Add-DiagramNode $dg ([string]$tokens[0])
+        $prev = Add-DiagramNode $dg ([string]$tokens[0]) $ln 'src'
         for ($k = 0; $k -lt $arrows.Count; $k++) {
-            $cur = Add-DiagramNode $dg ([string]$tokens[$k + 1])
+            $cur = Add-DiagramNode $dg ([string]$tokens[$k + 1]) $ln 'dst'
             if ($null -eq $prev -or $null -eq $cur) { $prev = $cur; continue }
             $ar = $arrows[$k].Groups['ar'].Value
             $lb = $arrows[$k].Groups['lb'].Value.Trim()
@@ -157,11 +194,102 @@ function ConvertTo-Diagram([string[]]$Lines, [int]$Line) {
             $kind = 'end'
             if ($ar -match '^<' -or $ar -eq [string][char]0x2194) { $kind = 'both' }
             elseif ($ar -notmatch '>$' -and $ar -ne [string][char]0x2192) { $kind = 'none' }
-            [void]$dg['edges'].Add(@{ a = $prev; b = $cur; label = $lb; dashed = [bool]($ar -match '\.'); arrow = $kind })
+            [void]$dg['edges'].Add(@{ a = $prev; b = $cur; label = $lb; dashed = [bool]($ar -match '\.'); arrow = $kind; line = $ln })
             $prev = $cur
         }
     }
+    Test-Diagram $dg
     return $dg
+}
+
+# Self-check of what was read: a box whose name still holds arrow text, a code, or a colon is
+# nearly always a line the parser misread, and two names that differ only in spaces or case are
+# nearly always one state written two ways. Both used to come out silently as extra boxes.
+function Test-Diagram($Dg) {
+    $seen = @{}
+    foreach ($id in @($Dg['nodes'].Keys)) {
+        if ($Dg['kinds'].ContainsKey($id)) { continue }
+        $ln = $(if ($Dg['nline'].ContainsKey($id)) { [int]$Dg['nline'][$id] } else { [int]$Dg['line'] })
+        $name = [string]$Dg['nodes'][$id]
+        if ($id -match '->|-->|=>|<-|\|' -or $name -match '->|=>|\|') {
+            Add-Warning $ln "diagram box '$name' still holds arrow text, so one line was read as a box. Write each link as 'A -> B: label'."
+        } elseif ($id -match ':') {
+            Add-Warning $ln "diagram box '$name' holds a colon. If the part after it is the arrow text, put a space after the colon: 'A -> B: label'."
+        } elseif ($id -match '[\[\]\(\)\{\}]') {
+            Add-Warning $ln "diagram box '$name' holds a bracket. Write a box as 'Name' or 'Name[CODE]' with nothing after the closing bracket."
+        }
+        $key = ($id -replace '\s+', '').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { Add-Warning $ln "diagram boxes '$($seen[$key])' and '$id' differ only in spaces or case, so they became two boxes. Write the name the same way every time." }
+        else { $seen[$key] = $id }
+    }
+    if ($Dg['edges'].Count -gt 0) {
+        $linked = @{}
+        foreach ($e in $Dg['edges']) { $linked[[string]$e['a']] = 1; $linked[[string]$e['b']] = 1 }
+        foreach ($id in @($Dg['nodes'].Keys)) {
+            if (-not $linked.ContainsKey($id) -and -not $Dg['kinds'].ContainsKey($id)) {
+                $ln = $(if ($Dg['nline'].ContainsKey($id)) { [int]$Dg['nline'][$id] } else { [int]$Dg['line'] })
+                Add-Warning $ln "diagram box '$($Dg['nodes'][$id])' has no arrow. Check the spelling of its name in the arrow lines."
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------------------
+# 2b. sequence diagram source -> participants and message rows
+# ------------------------------------------------------------------------------------------
+$script:SeqMsgRx = New-Object Text.RegularExpressions.Regex('^(?<a>.+?)\s*(?<ar>-->>|->>|-->|->|--x(?=\s)|-x(?=\s)|--\)|-\)|\u2192)\s*(?<pm>[+-]?)\s*(?<b>[^:]+?)\s*(?::\s*(?<m>.*))?$')
+function Add-SeqPart($Sq, [string]$Id, [string]$Label, [int]$Ln) {
+    $Id = $Id.Trim().Trim('"')
+    if (-not $Id) { return $null }
+    if (-not $Sq['parts'].Contains($Id)) { $Sq['parts'][$Id] = $(if ($Label) { $Label } else { $Id }); $Sq['pline'][$Id] = $Ln }
+    elseif ($Label) { $Sq['parts'][$Id] = $Label }
+    return $Id
+}
+function ConvertTo-Sequence([string[]]$Lines, [int]$Line) {
+    $sq = @{ t = 'sequence'; parts = (New-Object System.Collections.Specialized.OrderedDictionary); pline = @{}; rows = (New-List); line = $Line }
+    $num = $false; $no = 0; $warned = @{}
+    for ($li = 0; $li -lt $Lines.Count; $li++) {
+        $ln = $Line + 1 + $li
+        $s = ([string]$Lines[$li]).Trim()
+        if (-not $s -or $s -match '^(%%|//)') { continue }
+        if ($s -match '^(sequenceDiagram|title\b|accTitle\b|accDescr\b|activate\b|deactivate\b|create\b|destroy\b|links?\b|properties\b|details\b)') { continue }
+        if ($s -match '^autonumber\b') { $num = $true; continue }
+        if ($s -match '^(participant|actor)\s+(?<id>"[^"]+"|\S+?)(?:\s+as\s+(?<lb>.+))?\s*$') {
+            $id = $Matches['id'].Trim('"'); $lb = $(if ($Matches['lb']) { $Matches['lb'].Trim().Trim('"') } else { '' })
+            [void](Add-SeqPart $sq $id $lb $ln); continue
+        }
+        if ($s -match '^(loop|alt|else|opt|par|and|critical|option|break|rect|box|end)\b') {
+            if (-not $warned.ContainsKey('grp')) { Add-Warning $ln 'loop / alt / opt boxes are not drawn in a sequence diagram; the messages inside them are kept in order.'; $warned['grp'] = 1 }
+            continue
+        }
+        if ($s -match '^note\s+(?<w>over|left\s+of|right\s+of)\s+(?<p>[^:]+?)\s*:\s*(?<t>.*)$') {
+            $ps = @($Matches['p'].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $ids = New-List; foreach ($p in $ps) { [void]$ids.Add((Add-SeqPart $sq $p '' $ln)) }
+            $w = ($Matches['w'] -replace '\s+', ' ').ToLower()
+            [void]$sq['rows'].Add(@{ k = 'note'; w = $w; ids = $ids; text = $Matches['t'].Trim(); line = $ln })
+            continue
+        }
+        $m = $script:SeqMsgRx.Match($s)
+        if ($m.Success) {
+            $a = Add-SeqPart $sq $m.Groups['a'].Value '' $ln
+            $b = Add-SeqPart $sq $m.Groups['b'].Value '' $ln
+            $ar = $m.Groups['ar'].Value
+            $txt = $m.Groups['m'].Value.Trim()
+            $n = 0; if ($num) { $no++; $n = $no }
+            [void]$sq['rows'].Add(@{ k = 'msg'; a = $a; b = $b; text = $txt; dashed = [bool]($ar.StartsWith('--')); open = [bool]($ar -match '[x)]$'); n = $n; line = $ln })
+            continue
+        }
+        Add-Warning $ln "this sequence line was not understood and was left out: '$s'. Write a message as 'A -> B: text' (dashed reply: 'B --> A: text')."
+    }
+    # self-check: a participant nobody talks to is nearly always a misspelt name
+    $used = @{}
+    foreach ($r in $sq['rows']) { if ($r['k'] -eq 'msg') { $used[[string]$r['a']] = 1; $used[[string]$r['b']] = 1 } else { foreach ($x in $r['ids']) { $used[[string]$x] = 1 } } }
+    foreach ($id in @($sq['parts'].Keys)) {
+        if (-not $used.ContainsKey($id)) { Add-Warning ([int]$sq['pline'][$id]) "sequence participant '$id' sends and receives nothing. Check the spelling of its name in the message lines." }
+        if ($id -match '->|:') { Add-Warning ([int]$sq['pline'][$id]) "sequence participant '$id' holds arrow text or a colon, so a message line was misread. Write 'A -> B: text'." }
+    }
+    if ($sq['parts'].Count -gt 7) { Add-Warning $Line "the sequence diagram has $($sq['parts'].Count) participants; the columns will be narrow. Keep it to 6 or fewer." }
+    return $sq
 }
 
 # ------------------------------------------------------------------------------------------
@@ -214,14 +342,20 @@ function ConvertFrom-DeckMarkdown([string]$Text) {
             $i = $j
             if ($inNotes) { foreach ($b in $body) { [void]$cur['notes'].Add($b) }; continue }
             if ($null -eq $cur) { $cur = New-Slide 2 '' $ln; [void]$deck['slides'].Add($cur) }
-            $isDiagram = ($lang -in @('diagram', 'flow', 'flowchart'))
+            $isDiagram = ($lang -in @('diagram', 'flow', 'flowchart', 'state', 'statediagram'))
+            $isSeq = ($lang -in @('sequence', 'seq', 'sequencediagram'))
             if ($lang -eq 'mermaid') {
                 $first = ''
-                foreach ($b in $body) { if ($b.Trim()) { $first = $b.Trim(); break } }
-                if ($first -match '^(graph|flowchart)\b') { $isDiagram = $true }
-                else { Add-Warning $ln 'only Mermaid flowcharts (graph / flowchart) become a diagram; this block was kept as code.' }
+                foreach ($b in $body) { if ($b.Trim() -and $b.Trim() -notmatch '^%%') { $first = $b.Trim(); break } }
+                if ($first -match '^(graph|flowchart|stateDiagram)') { $isDiagram = $true }
+                elseif ($first -match '^sequenceDiagram') { $isSeq = $true }
+                else { Add-Warning $ln 'only Mermaid flowchart, stateDiagram and sequenceDiagram become a drawing; this block was kept as code. Draw it as a diagram or sequence block, or describe it in a table.' }
             }
-            if ($isDiagram) {
+            if ($isSeq) {
+                $sq = ConvertTo-Sequence ([string[]]@($body)) $ln
+                if ($sq['rows'].Count -eq 0) { Add-Warning $ln 'the sequence block has no messages; it was left out. Write lines like "A -> B: request".' }
+                else { [void]$cur['blocks'].Add($sq) }
+            } elseif ($isDiagram) {
                 $dg = ConvertTo-Diagram ([string[]]@($body)) $ln
                 if ($dg['nodes'].Count -eq 0) { Add-Warning $ln 'the diagram block has no nodes; it was left out. Write lines like "A -> B".' }
                 else { [void]$cur['blocks'].Add($dg) }
@@ -248,6 +382,7 @@ function ConvertFrom-DeckMarkdown([string]$Text) {
                 if ($j -lt $lines.Count -and $lines[$j] -match '^#{1,2}\s') { $pendingLayout = $want } elseif ($null -ne $cur) { $cur['layout'] = $want }
             }
             elseif ($c -match '^notes?\s*:\s*(.+)$' -and $null -ne $cur) { [void]$cur['notes'].Add($Matches[1]) }
+            elseif ($c -match '^(/\s*cards|end\s*cards?)$' -and $null -ne $cur) { [void]$cur['blocks'].Add(@{ t = 'endcards'; line = $ln }); $lastPara = $null; $blank = $true; $indents.Clear() }
             continue
         }
         if ($line -match '^\s*<!--' -and $line -notmatch '-->') { $inComment = $true; continue }
@@ -303,8 +438,16 @@ function ConvertFrom-DeckMarkdown([string]$Text) {
                 $j++
             }
             $rows = New-List
+            $badRow = 0
             while ($j -lt $lines.Count -and $lines[$j].Trim() -and $lines[$j].Contains('|')) {
-                if ($lines[$j] -notmatch $SEP_RX) { [void]$rows.Add((Split-TableRow $lines[$j])) }
+                if ($lines[$j] -notmatch $SEP_RX) {
+                    $cells = Split-TableRow $lines[$j]
+                    if ($cells.Count -ne $head.Count -and $badRow -eq 0) {
+                        $badRow = $j + 1
+                        Add-Warning $badRow "this table row has $($cells.Count) cells but the header has $($head.Count). A '|' inside a cell must be written as '\|'; an empty cell still needs its '|'."
+                    }
+                    [void]$rows.Add($cells)
+                }
                 $j++
             }
             $i = $j - 1
@@ -455,7 +598,26 @@ function Add-JsonBlock($Slide, $B, [int]$Line) {
             $dg = ConvertTo-Diagram ([string[]]@($src)) $Line
             if ($dg['nodes'].Count -gt 0) { [void]$Slide['blocks'].Add($dg) } else { Add-Warning $Line 'a diagram block has no nodes; it was left out.' }
         }
-        default { Add-Warning $Line "unknown block type '$type' was skipped. Use bullets, text, table, image, cards, code, quote or diagram." }
+        '^(sequence|seq)$' {
+            $src = New-List
+            if (Get-Prop $B @('autonumber', 'numbered')) { [void]$src.Add('autonumber') }
+            foreach ($p in @(Get-Prop $B @('participants', 'actors'))) {
+                if ($null -eq $p) { continue }
+                if ($p -is [string]) { [void]$src.Add("participant $p") } else { [void]$src.Add('participant ' + ([string](Get-Prop $p @('id'))) + ' as ' + ([string](Get-Prop $p @('label', 'name', 'id')))) }
+            }
+            foreach ($mm in @(Get-Prop $B @('messages', 'steps'))) {
+                if ($null -eq $mm) { continue }
+                if ($mm -is [string]) { [void]$src.Add($mm); continue }
+                $nt = Get-Prop $mm @('note')
+                if ($null -ne $nt) { [void]$src.Add('Note over ' + ([string](Get-Prop $mm @('over', 'from'))) + ': ' + [string]$nt); continue }
+                $sym = $(if ((Get-Prop $mm @('reply', 'dashed')) -or ([string](Get-Prop $mm @('style'))) -match 'dash') { '-->' } else { '->' })
+                [void]$src.Add(([string](Get-Prop $mm @('from', 'a'))) + " $sym " + ([string](Get-Prop $mm @('to', 'b'))) + ': ' + ([string](Get-Prop $mm @('text', 'label'))))
+            }
+            foreach ($l in @(Get-Prop $B @('text', 'lines'))) { foreach ($x in [regex]::Split([string]$l, "\r\n|\n|\r")) { [void]$src.Add($x) } }
+            $sq = ConvertTo-Sequence ([string[]]@($src)) $Line
+            if ($sq['rows'].Count -gt 0) { [void]$Slide['blocks'].Add($sq) } else { Add-Warning $Line 'a sequence block has no messages; it was left out.' }
+        }
+        default { Add-Warning $Line "unknown block type '$type' was skipped. Use bullets, text, table, image, cards, code, quote, diagram or sequence." }
     }
 }
 function ConvertFrom-DeckJson([string]$Text) {
@@ -495,6 +657,32 @@ if ($deck['meta'].ContainsKey('title') -and $deck['meta']['title'] -and ($deck['
     $deck['slides'].Insert(0, $cover)
 }
 if ($deck['slides'].Count -eq 0) { Stop-Run 3 "The deck file has no content. Start a slide with a '## Title' line." }
+
+# self-check: an unpaired ** or ` shows up on the slide as a raw mark
+function Test-Markup([string]$Text, [int]$Line) {
+    if (-not $Text -or $script:MarkupWarns -ge 10) { return }
+    $t = $Text -replace '\\[*`]', ''
+    $what = ''
+    if (([regex]::Matches($t, '\*\*')).Count % 2 -eq 1) { $what = '**' }
+    elseif (([regex]::Matches($t, '`')).Count % 2 -eq 1) { $what = '`' }
+    if ($what) {
+        $script:MarkupWarns++
+        $short = $(if ($Text.Length -gt 40) { $Text.Substring(0, 40) + '...' } else { $Text })
+        Add-Warning $Line "an unpaired $what will show as a raw mark: '$short'. Close it, or write \$what for a literal mark."
+    }
+}
+$script:MarkupWarns = 0
+foreach ($sl in $deck['slides']) {
+    Test-Markup ([string]$sl['title']) ([int]$sl['line'])
+    foreach ($b in $sl['blocks']) {
+        switch ([string]$b['t']) {
+            'para' { Test-Markup ([string]$b['text']) ([int]$b['line']) }
+            'h3' { Test-Markup ([string]$b['text']) ([int]$b['line']) }
+            'table' { foreach ($c in @($b['head'])) { Test-Markup ([string]$c) ([int]$b['line']) }; foreach ($r in $b['rows']) { foreach ($c in @($r)) { Test-Markup ([string]$c) ([int]$b['line']) } } }
+            'quote' { foreach ($p in $b['paras']) { Test-Markup ([string]$p['text']) ([int]$p['line']) } }
+        }
+    }
+}
 
 if (-not $Accent -and $deck['meta'].ContainsKey('accent')) { $Accent = [string]$deck['meta']['accent'] }
 if (-not $Accent) { $Accent = '2563EB' }
@@ -686,8 +874,20 @@ function Get-RunsXml([string]$Text, [int]$Sz, [string]$FillXml = '', [bool]$Bold
 # ------------------------------------------------------------------------------------------
 # 7. regions: what one slide holds, and how tall each piece is
 # ------------------------------------------------------------------------------------------
+$script:CardWarned = @{}
 function Get-Regions($Slide) {
-    $blocks = @($Slide['blocks'])
+    # <!-- /cards --> ends a run of ### cards, so that what follows is not swallowed by the last card
+    $regs = New-List
+    $seg = New-List
+    foreach ($b in @($Slide['blocks'])) {
+        if ($b['t'] -eq 'endcards') { foreach ($r in (Get-SegmentRegions $seg)) { [void]$regs.Add($r) }; $seg = New-List; continue }
+        [void]$seg.Add($b)
+    }
+    foreach ($r in (Get-SegmentRegions $seg)) { [void]$regs.Add($r) }
+    return , $regs
+}
+function Get-SegmentRegions($Blocks) {
+    $blocks = @($Blocks)
     $h3 = @(); $first = -1
     for ($i = 0; $i -lt $blocks.Count; $i++) { if ($blocks[$i]['t'] -eq 'h3') { $h3 += $i; if ($first -lt 0) { $first = $i } } }
     $cards = ($h3.Count -ge 2)
@@ -713,6 +913,15 @@ function Get-Regions($Slide) {
             $b = $blocks[$i]
             if ($b['t'] -eq 'h3') { $c = @{ title = $b['text']; paras = (New-List); line = $b['line'] }; [void]$all.Add($c) }
             else { [void]$c['paras'].Add($b) }
+        }
+        # self-check: a last card far longer than the others usually swallowed the lines after it
+        if ($all.Count -ge 2) {
+            $lastN = $all[$all.Count - 1]['paras'].Count; $maxN = 0
+            for ($q = 0; $q -lt $all.Count - 1; $q++) { if ($all[$q]['paras'].Count -gt $maxN) { $maxN = $all[$q]['paras'].Count } }
+            if ($lastN -ge 4 -and $lastN -ge 2 * [Math]::Max(1, $maxN) -and -not $script:CardWarned.ContainsKey([int]$all[$all.Count - 1]['line'])) {
+                $script:CardWarned[[int]$all[$all.Count - 1]['line']] = 1
+                Add-Warning ([int]$all[$all.Count - 1]['line']) "the last ### card holds $lastN lines, the others at most $maxN. Everything after a ### belongs to that card: if the lines after it are not part of the card, put <!-- /cards --> before them."
+            }
         }
         $chunks = [int][Math]::Ceiling($all.Count / 6.0)
         $per = [int][Math]::Ceiling($all.Count / [double]$chunks)
@@ -813,6 +1022,51 @@ function Measure-Quote($rg, [double]$W, [double]$s) {
     return @{ sz = $sz; h = $h }
 }
 
+# A sequence diagram: a header row of participant boxes, then one band per message or note.
+# A band is as tall as its wrapped label needs, so a long label never runs over the next arrow.
+function Get-SeqText($r) {
+    if ($r['k'] -eq 'msg' -and [int]$r['n'] -gt 0) { return "$($r['n']). $($r['text'])" }
+    return [string]$r['text']
+}
+function Get-SeqSpan($rg, $r, [double]$colW) {
+    $ids = @($rg['parts'].Keys)
+    if ($r['k'] -eq 'msg') {
+        $ia = [array]::IndexOf($ids, [string]$r['a']); $ib = [array]::IndexOf($ids, [string]$r['b'])
+        if ($ia -eq $ib) { return @(($colW * 0.9 - 8), 'self') }
+        return @(([Math]::Abs($ib - $ia) * $colW - 14), 'line')
+    }
+    $n = @($r['ids']).Count
+    if ($r['w'] -eq 'over' -and $n -gt 1) {
+        $ix = @($r['ids'] | ForEach-Object { [array]::IndexOf($ids, [string]$_) })
+        $span = (($ix | Measure-Object -Maximum).Maximum - ($ix | Measure-Object -Minimum).Minimum) * $colW + $colW * 0.8
+        return @(($span - 16), 'note')
+    }
+    return @(($colW * 0.86 - 16), 'note')
+}
+function Measure-Sequence($rg, [double]$W, [double]$s) {
+    $np = [Math]::Max(1, $rg['parts'].Count)
+    $colW = $W / $np
+    $bw = [Math]::Min(180.0, $colW * 0.84)
+    $hsz = [int][Math]::Max(10, [Math]::Round(14 * $s)); $sz = [int][Math]::Max(9, [Math]::Round(12 * $s))
+    $lines = 1
+    foreach ($id in $rg['parts'].Keys) { $n = Measure-Lines (Get-Plain ([string]$rg['parts'][$id])) $hsz ($bw - 12) $true; if ($n -gt $lines) { $lines = $n } }
+    $headH = [Math]::Max(34.0, $lines * (Get-LineHeight $hsz) + 14)
+    $lh = Get-LineHeight $sz
+    $rowH = New-List; $total = 0.0
+    foreach ($r in $rg['rows']) {
+        $sp = Get-SeqSpan $rg $r $colW
+        $n = Measure-Lines (Get-Plain (Get-SeqText $r)) $sz ([double]$sp[0])
+        if (-not (Get-SeqText $r)) { $n = 0 }
+        switch ([string]$sp[1]) {
+            'line' { $h = [Math]::Max(26.0 * $s, $n * $lh + 14) }
+            'self' { $h = $n * $lh + 30 }
+            default { $h = $n * $lh + 18 }
+        }
+        [void]$rowH.Add($h); $total += $h
+    }
+    return @{ colW = $colW; bw = $bw; hsz = $hsz; sz = $sz; headH = $headH; rowH = $rowH; h = $headH + 12 + $total + 10 }
+}
+
 $script:Media = @{}
 $script:MediaOrder = New-List
 function Get-ImageInfo($rg) {
@@ -895,13 +1149,22 @@ function Get-DiagramPlan($rg) {
     }
     $maxR = 1; foreach ($l in $layers) { if ($l.Count -gt $maxR) { $maxR = $l.Count } }
     # a chain of states whose last state returns to the first is a state machine: lay it out as a ring
+    # (the start and end dots of a state machine do not count: they sit outside the ring)
     $ring = $false
-    if ($ids.Count -ge 3 -and $ids.Count -le 8 -and $nL -eq $ids.Count) {
-        for ($i = 0; $i -lt $edges.Count; $i++) {
-            if ($script:DgBack.ContainsKey($i) -and $script:DgBack[$i] -eq 1 -and $layer[[string]$edges[$i]['a']] -eq ($nL - 1) -and $layer[[string]$edges[$i]['b']] -eq 0) { $ring = $true }
+    $core = @($ids | Where-Object { -not $rg['kinds'].ContainsKey($_) })
+    $chain = New-List
+    if ($core.Count -ge 3 -and $core.Count -le 8) {
+        $byLayer = @{}
+        foreach ($id in $core) { $byLayer[[int]$layer[$id]] = $id }
+        if ($byLayer.Count -eq $core.Count) {
+            $lo = ($byLayer.Keys | Measure-Object -Minimum).Minimum; $hi = ($byLayer.Keys | Measure-Object -Maximum).Maximum
+            for ($i = 0; $i -lt $edges.Count; $i++) {
+                if ($script:DgBack.ContainsKey($i) -and $script:DgBack[$i] -eq 1 -and $edges[$i]['a'] -eq $byLayer[[int]$hi] -and $edges[$i]['b'] -eq $byLayer[[int]$lo]) { $ring = $true }
+            }
+            if ($ring) { foreach ($k in ($byLayer.Keys | Sort-Object)) { [void]$chain.Add([string]$byLayer[$k]) } }
         }
     }
-    $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack; ring = $ring }
+    $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack; ring = $ring; chain = $chain }
     if ($ids.Count -gt 24) { Add-Warning ([int]$rg['line']) "the diagram has $($ids.Count) nodes; boxes will be small. Split it into two diagrams." }
     return $rg['plan']
 }
@@ -931,8 +1194,9 @@ function Get-RegionSize($rg, [double]$W, [double]$s) {
             $plan = Get-DiagramPlan $rg
             $n = $(if ($rg['dir'] -eq 'TB') { $plan['nL'] } else { $plan['maxR'] })
             $r = @{ min = [Math]::Max(90.0, $n * 46.0 * $s); want = [Math]::Max(160.0, $n * 104.0) }
-            if ($plan['ring']) { $r = $(if ($rg['nodes'].Count -gt 4) { @{ min = 300.0; want = 400.0 } } else { @{ min = 250.0; want = 340.0 } }) }
+            if ($plan['ring']) { $r = $(if ($plan['chain'].Count -gt 4) { @{ min = 300.0; want = 400.0 } } else { @{ min = 250.0; want = 340.0 } }) }
         }
+        'sequence' { $m = Measure-Sequence $rg $W $s; $r = @{ min = $m['h']; want = $m['h'] + 6 * $rg['rows'].Count; m = $m } }
     }
     $rg['_m'][$key] = $r
     return $r
@@ -988,6 +1252,19 @@ function Split-Region($rg, [double]$W, [double]$H, [double]$s) {
             $a = Copy-Region $rg; $b = Copy-Region $rg
             $a['lines'] = New-List; $b['lines'] = New-List
             for ($i = 0; $i -lt $rg['lines'].Count; $i++) { if ($i -lt $k) { [void]$a['lines'].Add($rg['lines'][$i]) } else { [void]$b['lines'].Add($rg['lines'][$i]) } }
+            return @{ head = $a; tail = $b }
+        }
+        'sequence' {
+            # the participant header is drawn again on the next slide; the numbers run on
+            $m = Measure-Sequence $rg $W $s
+            $acc = $m['headH'] + 22; $k = 0
+            foreach ($rh in $m['rowH']) { if ($acc + $rh -gt $H -and $k -gt 0) { break }; $acc += $rh; $k++ }
+            if ($k -ge $rg['rows'].Count) { $k = $rg['rows'].Count - 1 }
+            if ($k -lt 1) { return $null }
+            $a = Copy-Region $rg; $b = Copy-Region $rg
+            $a['rows'] = New-List; $b['rows'] = New-List
+            for ($i = 0; $i -lt $rg['rows'].Count; $i++) { if ($i -lt $k) { [void]$a['rows'].Add($rg['rows'][$i]) } else { [void]$b['rows'].Add($rg['rows'][$i]) } }
+            $b['line'] = $b['rows'][0]['line']
             return @{ head = $a; tail = $b }
         }
         'cards' {
@@ -1261,13 +1538,65 @@ function Get-CurveXml([double[]]$Coords, [string]$LnXml) {
         "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=`"0`" t=`"0`" r=`"r`" b=`"b`"/><a:pathLst><a:path w=`"$(E $bw)`" h=`"$(E $bh)`" fill=`"none`"><a:moveTo>$($pp[0])</a:moveTo>$seg</a:path></a:pathLst></a:custGeom><a:noFill/>$LnXml</p:spPr></p:sp>"
 }
 
+function Get-QuadPoints([double]$x1, [double]$y1, [double]$qx, [double]$qy, [double]$x2, [double]$y2, [int]$N = 24) {
+    $pts = New-List
+    for ($k = 1; $k -lt $N; $k++) {
+        $t = $k / [double]$N; $u = 1 - $t
+        [void]$pts.Add(@(($u * $u * $x1 + 2 * $u * $t * $qx + $t * $t * $x2), ($u * $u * $y1 + 2 * $u * $t * $qy + $t * $t * $y2)))
+    }
+    return , $pts
+}
+# True when one of the points falls inside a box other than the two the arrow joins.
+function Test-PathHit($Pts, $Boxes, [string]$IdA, [string]$IdB) {
+    foreach ($id in $Boxes.Keys) {
+        if ($id -eq $IdA -or $id -eq $IdB) { continue }
+        $bx = $Boxes[$id]
+        foreach ($p in $Pts) {
+            if ($p[0] -gt $bx['x'] - 3 -and $p[0] -lt $bx['x'] + $bx['w'] + 3 -and $p[1] -gt $bx['y'] - 3 -and $p[1] -lt $bx['y'] + $bx['h'] + 3) { return $true }
+        }
+    }
+    return $false
+}
+function Test-RectFree([double]$x, [double]$y, [double]$w, [double]$h, $Boxes, $Taken) {
+    if ($x -lt 2 -or $y -lt 2 -or ($x + $w) -gt ($SW - 2) -or ($y + $h) -gt ($SH - 2)) { return $false }
+    foreach ($bx in $Boxes.Values) {
+        if ($x -lt $bx['x'] + $bx['w'] + 2 -and $x + $w -gt $bx['x'] - 2 -and $y -lt $bx['y'] + $bx['h'] + 2 -and $y + $h -gt $bx['y'] - 2) { return $false }
+    }
+    foreach ($r in $Taken) {
+        if ($x -lt $r[0] + $r[2] + 2 -and $x + $w -gt $r[0] - 2 -and $y -lt $r[1] + $r[3] + 2 -and $y + $h -gt $r[1] - 2) { return $false }
+    }
+    return $true
+}
+# A curved arrow from box a to box b that bows to one side far enough to clear every other box.
+# Returns x1,y1,qx,qy,x2,y2 or $null.
+function Find-Bow($a, $b, $Boxes, [string]$IdA, [string]$IdB, [double]$Sign, [double]$Rise0) {
+    $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
+    $len = [Math]::Sqrt($ddx * $ddx + $ddy * $ddy); if ($len -lt 1) { $len = 1 }
+    $ux = -$ddy / $len; $uy = $ddx / $len
+    $mcx = ($a['cx'] + $b['cx']) / 2; $mcy = ($a['cy'] + $b['cy']) / 2
+    $half = [Math]::Abs($ux) * $a['w'] / 2 + [Math]::Abs($uy) * $a['h'] / 2
+    foreach ($extra in @(0, 30, 60, 100, 150)) {
+        foreach ($sg in @($Sign, -$Sign)) {
+            $rise = $half + $Rise0 + $extra
+            $qx = $mcx + $sg * $ux * (2 * $rise - $half); $qy = $mcy + $sg * $uy * (2 * $rise - $half)
+            $p1 = Get-BoxPoint $a $qx $qy; $p2 = Get-BoxPoint $b $qx $qy
+            $topX = 0.25 * $p1[0] + 0.5 * $qx + 0.25 * $p2[0]; $topY = 0.25 * $p1[1] + 0.5 * $qy + 0.25 * $p2[1]
+            if ($topX -lt 4 -or $topY -lt 4 -or $topX -gt $SW - 4 -or $topY -gt $SH - 4) { continue }
+            $pts = Get-QuadPoints $p1[0] $p1[1] $qx $qy $p2[0] $p2[1]
+            if (-not (Test-PathHit $pts $Boxes $IdA $IdB)) { return @([double]$p1[0], [double]$p1[1], [double]$qx, [double]$qy, [double]$p2[0], [double]$p2[1], [double]($sg * $ux), [double]($sg * $uy)) }
+        }
+    }
+    return $null
+}
+
 function Get-DiagramXml($pl) {
     $rg = $pl['rg']; $plan = Get-DiagramPlan $rg
     $tb = ($rg['dir'] -eq 'TB')
     $ring = [bool]$plan['ring']
     $nL = [int]$plan['nL']; $maxR = [int]$plan['maxR']
     $x0 = [double]$pl['x']; $y0 = [double]$pl['y']; $w = [double]$pl['w']; $h = [double]$pl['h']
-    if ($ring -and $rg['nodes'].Count -gt 4) { $nw = [Math]::Min(150.0, $w * 0.19); $nh = [Math]::Min(54.0, $h * 0.16) }
+    $kinds = $rg['kinds']
+    if ($ring -and $plan['chain'].Count -gt 4) { $nw = [Math]::Min(150.0, $w * 0.19); $nh = [Math]::Min(54.0, $h * 0.16) }
     elseif ($ring) { $nw = [Math]::Min(170.0, $w * 0.22); $nh = [Math]::Min(62.0, $h * 0.2) }
     elseif ($tb) { $cellW = $w / $maxR; $cellH = $h / $nL; $nw = [Math]::Min(220.0, $cellW * 0.72); $nh = [Math]::Min(60.0, $cellH * 0.56) }
     else { $cellW = $w / $nL; $cellH = $h / $maxR; $nw = [Math]::Min(200.0, $cellW * 0.66); $nh = [Math]::Min(68.0, $cellH * 0.64) }
@@ -1275,15 +1604,14 @@ function Get-DiagramXml($pl) {
     $box = @{}
     $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 5)`" tIns=`"$(E 3)`" rIns=`"$(E 5)`" bIns=`"$(E 3)`" rtlCol=`"0`" anchor=`"ctr`"/>"
     $spots = New-List      # each: id, centre x, centre y
+    $midX = $x0 + $w / 2; $midY = $y0 + $h / 2
     if ($ring) {
         # one closed loop: the states go round a ring, in the order of the loop
-        $chain = New-List
-        foreach ($names in $plan['layers']) { foreach ($nm in $names) { [void]$chain.Add([string]$nm) } }
+        $chain = $plan['chain']
         $cnt = $chain.Count
         $rx = [Math]::Max($nw * 0.7, [Math]::Min(210.0, $w / 2 - $nw / 2 - 150))
         if ($cnt -gt 4) { $rx = [Math]::Max($nw * 0.9, [Math]::Min(260.0, $w / 2 - $nw / 2 - 110)) }
         $ry = [Math]::Max($nh * 0.75, $h / 2 - $nh / 2 - 58)
-        $midX = $x0 + $w / 2; $midY = $y0 + $h / 2
         for ($q = 0; $q -lt $cnt; $q++) {
             if ($cnt -eq 4) {
                 $rad = (-135 + 90 * $q) * [Math]::PI / 180
@@ -1303,20 +1631,46 @@ function Get-DiagramXml($pl) {
             }
         }
     }
+    $DOT = 20.0
     foreach ($sp in $spots) {
         $id = [string]$sp[0]; $cx = [double]$sp[1]; $cy = [double]$sp[2]
+        if ($kinds.ContainsKey($id)) { continue }
         $label = [string]$rg['nodes'][$id]
         $plain = Get-Plain $label
         $sub = ''
         if ($rg.ContainsKey('subs') -and $rg['subs'].ContainsKey($id)) { $sub = [string]$rg['subs'][$id] }
         $avail = $nh - 6
-        if ($sub) { $avail -= (Get-LineHeight 10) }
+        if ($sub) { $avail -= (Get-LineHeight 10) * [Math]::Min(2, (Measure-Lines (Get-Plain $sub) 10 ($nw - 12))) }
         $sz = 14
         while ($sz -gt 8 -and ((Measure-Lines $plain $sz ($nw - 12)) * (Get-LineHeight $sz)) -gt $avail) { $sz-- }
         $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $label $sz (Get-Solid '1F2937'))</a:p>"
         if ($sub) { $paras += "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $sub 10 (Get-Solid '6B7280'))</a:p>" }
         [void]$sb.Append((Get-BoxXml 'Node' ($cx - $nw / 2) ($cy - $nh / 2) $nw $nh $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras))
         $box[$id] = @{ sid = $script:LastId; x = $cx - $nw / 2; y = $cy - $nh / 2; w = $nw; h = $nh; cx = $cx; cy = $cy }
+    }
+    # start and end dots: in a ring they sit just outside the state they lead to or come from
+    foreach ($sp in $spots) { if ($kinds.ContainsKey([string]$sp[0])) { $box[[string]$sp[0]] = @{ cx = [double]$sp[1]; cy = [double]$sp[2] } } }
+    foreach ($id in @($kinds.Keys)) {
+        if ($ring) {
+            $nb = $null
+            foreach ($e in $rg['edges']) { if ($e['a'] -eq $id -and $box.ContainsKey([string]$e['b']) -and -not $kinds.ContainsKey([string]$e['b'])) { $nb = $box[[string]$e['b']] }; if ($e['b'] -eq $id -and $box.ContainsKey([string]$e['a']) -and -not $kinds.ContainsKey([string]$e['a'])) { $nb = $box[[string]$e['a']] } }
+            if ($null -eq $nb) { $box[$id] = @{ cx = $x0 + 20; cy = $y0 + 20 } }
+            else {
+                $vx = $nb['cx'] - $midX; $vy = $nb['cy'] - $midY
+                if ($id -eq '[*]end') { $vx = -$vx }
+                $ln = [Math]::Sqrt($vx * $vx + $vy * $vy); if ($ln -lt 1) { $vx = -1; $vy = 0; $ln = 1 }
+                $vx /= $ln; $vy /= $ln
+                if ([Math]::Abs($vx) -ge [Math]::Abs($vy)) { $dx = [Math]::Sign($vx) * ($nb['w'] / 2 + 40); $dy = 0 } else { $dx = 0; $dy = [Math]::Sign($vy) * ($nb['h'] / 2 + 34) }
+                $box[$id] = @{ cx = [Math]::Max($x0 + 12, [Math]::Min($x0 + $w - 12, $nb['cx'] + $dx)); cy = [Math]::Max($y0 + 12, [Math]::Min($y0 + $h - 12, $nb['cy'] + $dy)) }
+            }
+        }
+        $bx = $box[$id]
+        if ($null -eq $bx) { continue }
+        $bx['w'] = $DOT; $bx['h'] = $DOT; $bx['x'] = $bx['cx'] - $DOT / 2; $bx['y'] = $bx['cy'] - $DOT / 2
+        $geo = $(if ($kinds[$id] -eq 'end') { '<a:prstGeom prst="donut"><a:avLst><a:gd name="adj" fmla="val 18000"/></a:avLst></a:prstGeom>' } else { '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>' })
+        $did = Next-Id; $script:Stat.shapes++
+        [void]$sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$did`" name=`"$(if ($kinds[$id] -eq 'end') { 'End' } else { 'Start' }) $did`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm $bx['x'] $bx['y'] $DOT $DOT)$geo$FILL_ACCENT$LN_NONE</p:spPr></p:sp>")
+        $bx['sid'] = $did; $bx['dot'] = 1
     }
     $gx = 0.0; $gy = 0.0
     foreach ($bx in $box.Values) { $gx += $bx['cx']; $gy += $bx['cy'] }
@@ -1331,6 +1685,7 @@ function Get-DiagramXml($pl) {
         }
     }
     $labels = New-Object Text.StringBuilder
+    $taken = New-List
     $edges = @($rg['edges'])
     $seen = @{}
     for ($i = 0; $i -lt $edges.Count; $i++) {
@@ -1338,6 +1693,7 @@ function Get-DiagramXml($pl) {
         $ida = [string]$e['a']; $idb = [string]$e['b']
         $a = $box[$ida]; $b = $box[$idb]
         if ($null -eq $a -or $null -eq $b) { continue }
+        $eLine = $(if ($e.ContainsKey('line')) { [int]$e['line'] } else { [int]$rg['line'] })
         $head = ''; $tail = ''
         if ($e['arrow'] -eq 'end') { $tail = 'triangle' } elseif ($e['arrow'] -eq 'both') { $head = 'triangle'; $tail = 'triangle' }
         $lt = ''; $lw = 0.0; $lh = 0.0
@@ -1353,32 +1709,69 @@ function Get-DiagramXml($pl) {
             $seen[$pk] = $dup + 1
             if ($dup -gt 0) { $mode = 'curve' }
         }
-        # a second arrow between the same two boxes, and a loop, get a wrapped label
         if ($lt) {
             $cap = $(if ($mode -eq 'line') { 180.0 } else { 124.0 })
             if ($lw -gt $cap) { $lw = $cap }
             $lh = (Measure-Lines $lt 11 ($lw - 8)) * (Get-LineHeight 11) + 4
         }
-        $lcx = 0.0; $lcy = 0.0
+        $glue = -not ($a.ContainsKey('dot') -or $b.ContainsKey('dot'))
+        $cand = New-List     # label centre candidates
         if ($mode -eq 'line') {
             $la = [int]$plan['layer'][$ida]; $lb = [int]$plan['layer'][$idb]
             # connection sites of a rectangle: 0 top, 1 left, 2 bottom, 3 right
-            if ($ring) {
-                $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
-                if ([Math]::Abs($ddx) -ge [Math]::Abs($ddy)) { if ($ddx -ge 0) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 } }
-                else { if ($ddy -ge 0) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 } }
+            if (-not $glue) {
+                $p1 = Get-BoxPoint $a $b['cx'] $b['cy']; $p2 = Get-BoxPoint $b $a['cx'] $a['cy']; $s1 = 0; $s2 = 0
             } else {
-                if ($la -gt $lb) { $t = $a; $a = $b; $b = $t; $t = $head; $head = $tail; $tail = $t }
-                if ($la -ne $lb) {
-                    if ($tb) { $s1 = 2; $s2 = 0 } else { $s1 = 3; $s2 = 1 }
-                } elseif ($tb) {
-                    if ($a['cx'] -le $b['cx']) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 }
+                if ($ring) {
+                    $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
+                    if ([Math]::Abs($ddx) -ge [Math]::Abs($ddy)) { if ($ddx -ge 0) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 } }
+                    else { if ($ddy -ge 0) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 } }
                 } else {
-                    if ($a['cy'] -le $b['cy']) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 }
+                    if ($la -gt $lb) { $t = $a; $a = $b; $b = $t; $t = $head; $head = $tail; $tail = $t; $t = $ida; $ida = $idb; $idb = $t }
+                    if ($la -ne $lb) {
+                        if ($tb) { $s1 = 2; $s2 = 0 } else { $s1 = 3; $s2 = 1 }
+                    } elseif ($tb) {
+                        if ($a['cx'] -le $b['cx']) { $s1 = 3; $s2 = 1 } else { $s1 = 1; $s2 = 3 }
+                    } else {
+                        if ($a['cy'] -le $b['cy']) { $s1 = 2; $s2 = 0 } else { $s1 = 0; $s2 = 2 }
+                    }
+                }
+                $p1 = & $pt $a $s1; $p2 = & $pt $b $s2
+            }
+            # a straight arrow that would run over another box goes round it instead
+            $seg = New-List
+            for ($k = 1; $k -lt 24; $k++) { $t = $k / 24.0; [void]$seg.Add(@(($p1[0] + ($p2[0] - $p1[0]) * $t), ($p1[1] + ($p2[1] - $p1[1]) * $t))) }
+            if (Test-PathHit $seg $box $ida $idb) {
+                $sgn = $(if ((((($a['cx'] + $b['cx']) / 2) - $gx) * (-($b['cy'] - $a['cy'])) + ((($a['cy'] + $b['cy']) / 2) - $gy) * ($b['cx'] - $a['cx'])) -lt 0) { -1.0 } else { 1.0 })
+                $bow = Find-Bow $a $b $box $ida $idb $sgn 30
+                if ($null -ne $bow) { $mode = 'routed' }
+                else { Add-Warning $eLine "the arrow from '$ida' to '$idb' runs over another box. Reorder the lines or split the diagram." }
+            }
+            if ($mode -eq 'line') {
+                $nx = -($p2[1] - $p1[1]); $ny = ($p2[0] - $p1[0]); $nl = [Math]::Sqrt($nx * $nx + $ny * $ny); if ($nl -lt 1) { $nl = 1 }
+                $nx /= $nl; $ny /= $nl
+                $off = [Math]::Abs($nx) * ($lw / 2 + 4) + [Math]::Abs($ny) * ($lh / 2 + 4)
+                foreach ($t in @(0.5, 0.38, 0.62, 0.28, 0.72)) {
+                    $mx = $p1[0] + ($p2[0] - $p1[0]) * $t; $my = $p1[1] + ($p2[1] - $p1[1]) * $t
+                    [void]$cand.Add(@($mx, $my)); [void]$cand.Add(@(($mx + $nx * $off), ($my + $ny * $off))); [void]$cand.Add(@(($mx - $nx * $off), ($my - $ny * $off)))
                 }
             }
-            $p1 = & $pt $a $s1; $p2 = & $pt $b $s2
-            $lcx = ($p1[0] + $p2[0]) / 2; $lcy = ($p1[1] + $p2[1]) / 2
+        }
+        if ($mode -eq 'curve') {
+            # bows away from the middle of the diagram so it does not lie on the first arrow
+            $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
+            $len = [Math]::Sqrt($ddx * $ddx + $ddy * $ddy); if ($len -lt 1) { $len = 1 }
+            $ux = -$ddy / $len; $uy = $ddx / $len
+            $mcx = ($a['cx'] + $b['cx']) / 2; $mcy = ($a['cy'] + $b['cy']) / 2
+            $sgn = 1.0
+            if ((($mcx - $gx) * $ux + ($mcy - $gy) * $uy) -lt -0.01) { $sgn = -1.0 }
+            if (($dup % 2) -eq 0) { $sgn = -$sgn }
+            $bow = Find-Bow $a $b $box $ida $idb $sgn (30 + 24 * [Math]::Floor(($dup - 1) / 2))
+            if ($null -eq $bow) {
+                $bow = Find-Bow $a $b @{} $ida $idb $sgn (30 + 24 * [Math]::Floor(($dup - 1) / 2))
+                Add-Warning $eLine "the curved arrow from '$ida' to '$idb' runs over another box. Reorder the lines or split the diagram."
+            }
+            $mode = 'routed'
         }
         $ln = '<a:ln w="15875"><a:solidFill><a:srgbClr val="4B5563"/></a:solidFill>'
         if ($e['dashed']) { $ln += '<a:prstDash val="dash"/>' }
@@ -1390,39 +1783,119 @@ function Get-DiagramXml($pl) {
             if ($p2[0] -lt $p1[0] - 0.01) { $flip += ' flipH="1"' }
             if ($p2[1] -lt $p1[1] - 0.01) { $flip += ' flipV="1"' }
             $id = Next-Id; $script:Stat.connectors++
-            [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Connector $id`"/><p:cNvCxnSpPr><a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/><a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
+            $cxn = $(if ($glue) { "<a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/><a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/>" } else { '' })
+            [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Connector $id`"/><p:cNvCxnSpPr>$cxn</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
             [void]$sb.Append("<p:spPr>$(Get-Xfrm ([Math]::Min($p1[0], $p2[0])) ([Math]::Min($p1[1], $p2[1])) ([Math]::Abs($p2[0] - $p1[0])) ([Math]::Abs($p2[1] - $p1[1])) 'a:xfrm' $flip)<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom>$ln</p:spPr></p:cxnSp>")
-        } elseif ($mode -eq 'curve') {
-            # bows away from the middle of the diagram so it does not lie on the first arrow
-            $ddx = $b['cx'] - $a['cx']; $ddy = $b['cy'] - $a['cy']
-            $len = [Math]::Sqrt($ddx * $ddx + $ddy * $ddy); if ($len -lt 1) { $len = 1 }
-            $ux = -$ddy / $len; $uy = $ddx / $len
-            $mcx = ($a['cx'] + $b['cx']) / 2; $mcy = ($a['cy'] + $b['cy']) / 2
-            if ((($mcx - $gx) * $ux + ($mcy - $gy) * $uy) -lt -0.01) { $ux = -$ux; $uy = -$uy }
-            if (($dup % 2) -eq 0) { $ux = -$ux; $uy = -$uy }
-            $half = [Math]::Abs($ux) * $a['w'] / 2 + [Math]::Abs($uy) * $a['h'] / 2
-            $rise = $half + 30 + 24 * [Math]::Floor(($dup - 1) / 2)
-            $qx = $mcx + $ux * (2 * $rise - $half); $qy = $mcy + $uy * (2 * $rise - $half)
-            $p1 = Get-BoxPoint $a $qx $qy; $p2 = Get-BoxPoint $b $qx $qy
-            [void]$sb.Append((Get-CurveXml @([double]$p1[0], [double]$p1[1], [double]$qx, [double]$qy, [double]$p2[0], [double]$p2[1]) $ln))
-            $topX = 0.25 * $p1[0] + 0.5 * $qx + 0.25 * $p2[0]; $topY = 0.25 * $p1[1] + 0.5 * $qy + 0.25 * $p2[1]
-            $lcx = $topX + $ux * ([Math]::Abs($ux) * $lw / 2 + [Math]::Abs($uy) * $lh / 2 + 2)
-            $lcy = $topY + $uy * ([Math]::Abs($ux) * $lw / 2 + [Math]::Abs($uy) * $lh / 2 + 2)
+        } elseif ($mode -eq 'routed') {
+            # the curve keeps the direction of the arrow: it always starts at the source box
+            $c = @($bow[0], $bow[1], $bow[2], $bow[3], $bow[4], $bow[5])
+            if ([string]$e['a'] -ne $ida) { $c = @($bow[4], $bow[5], $bow[2], $bow[3], $bow[0], $bow[1]); $t = $head; $head = $tail; $tail = $t }
+            [void]$sb.Append((Get-CurveXml ([double[]]$c) $ln))
+            $ox = [double]$bow[6]; $oy = [double]$bow[7]
+            $push = [Math]::Abs($ox) * ($lw / 2 + 4) + [Math]::Abs($oy) * ($lh / 2 + 4)
+            foreach ($t in @(0.5, 0.36, 0.64)) {
+                $u = 1 - $t
+                $mx = $u * $u * $bow[0] + 2 * $u * $t * $bow[2] + $t * $t * $bow[4]; $my = $u * $u * $bow[1] + 2 * $u * $t * $bow[3] + $t * $t * $bow[5]
+                [void]$cand.Add(@(($mx + $ox * $push), ($my + $oy * $push))); [void]$cand.Add(@($mx, $my)); [void]$cand.Add(@(($mx - $ox * $push), ($my - $oy * $push)))
+            }
         } else {
             # an arrow from a box back to itself
             $sgn = $(if ($a['cy'] -le $gy + 0.01) { -1 } else { 1 })
             $ey = $a['cy'] + $sgn * $a['h'] / 2
             $x1 = $a['cx'] - $a['w'] * 0.2; $x2 = $a['cx'] + $a['w'] * 0.2
             [void]$sb.Append((Get-CurveXml @([double]$x1, [double]$ey, [double]($x1 - 16), [double]($ey + $sgn * 40), [double]($x2 + 16), [double]($ey + $sgn * 40), [double]$x2, [double]$ey) $ln))
-            $lcx = $a['cx']; $lcy = $ey + $sgn * (30 + $lh / 2 + 2)
+            [void]$cand.Add(@($a['cx'], ($ey + $sgn * (30 + $lh / 2 + 2))))
+            [void]$cand.Add(@(($a['cx'] + $a['w'] * 0.2 + 22 + $lw / 2), ($ey + $sgn * 22)))
+            [void]$cand.Add(@(($a['cx'] - $a['w'] * 0.2 - 22 - $lw / 2), ($ey + $sgn * 22)))
         }
         if ($lt) {
+            # the first spot that covers no box and no other label; else the first spot, reported
+            $pick = $null
+            foreach ($cc in $cand) { if (Test-RectFree ($cc[0] - $lw / 2) ($cc[1] - $lh / 2) $lw $lh $box $taken) { $pick = $cc; break } }
+            if ($null -eq $pick) {
+                $pick = $cand[0]
+                Add-Warning $eLine "the arrow text '$lt' covers a box or another arrow text. Shorten it, or move the detail to the slide text."
+            }
+            $lcx = [double]$pick[0]; $lcy = [double]$pick[1]
+            [void]$taken.Add(@(($lcx - $lw / 2), ($lcy - $lh / 2), $lw, $lh))
             $lid = Next-Id; $script:Stat.shapes++
             [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($lcx - $lw / 2) ($lcy - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
             [void]$labels.Append("<p:txBody><a:bodyPr wrap=`"square`" lIns=`"$(E 4)`" tIns=`"$(E 1)`" rIns=`"$(E 4)`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"ctr`"/><a:lstStyle/><a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml ([string]$e['label']) 11 (Get-Solid '4B5563'))</a:p></p:txBody></p:sp>")
         }
     }
     return $sb.ToString() + $labels.ToString()
+}
+
+# A sequence diagram drawn from shapes: participant boxes, dashed lifelines glued under them,
+# one arrow per message with its text above it, notes as boxes, a loop for a message to itself.
+function Get-SequenceXml($pl, [double]$s) {
+    $rg = $pl['rg']; $m = Measure-Sequence $rg $pl['w'] $s
+    $ids = @($rg['parts'].Keys)
+    $x0 = [double]$pl['x']; $y0 = [double]$pl['y']; $colW = [double]$m['colW']; $bw = [double]$m['bw']
+    $n = [Math]::Max(1, $rg['rows'].Count)
+    $extra = [Math]::Max(0.0, [Math]::Min(14.0, ([double]$pl['h'] - $m['h']) / $n))
+    $sb = New-Object Text.StringBuilder
+    $cxOf = @{}; $sid = @{}
+    $bp = "<a:bodyPr wrap=`"square`" lIns=`"$(E 5)`" tIns=`"$(E 3)`" rIns=`"$(E 5)`" bIns=`"$(E 3)`" rtlCol=`"0`" anchor=`"ctr`"/>"
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        $cx = $x0 + $colW * ($i + 0.5); $cxOf[$ids[$i]] = $cx
+        $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml ([string]$rg['parts'][$ids[$i]]) $m['hsz'] (Get-Solid '1F2937') $true)</a:p>"
+        [void]$sb.Append((Get-BoxXml 'Participant' ($cx - $bw / 2) $y0 $bw $m['headH'] $GEOM_ROUND $FILL_TINT '<a:ln w="12700"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>' $bp $paras))
+        $sid[$ids[$i]] = $script:LastId
+    }
+    $bottom = $y0 + $m['headH'] + 12 + 10
+    foreach ($rh in $m['rowH']) { $bottom += $rh + $extra }
+    $bottom = [Math]::Min($bottom, [double]$pl['y'] + [double]$pl['h'])
+    foreach ($id in $ids) {
+        $lid = Next-Id; $script:Stat.connectors++
+        $ly = $y0 + $m['headH']
+        [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$lid`" name=`"Lifeline $lid`"/><p:cNvCxnSpPr><a:stCxn id=`"$($sid[$id])`" idx=`"2`"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>")
+        [void]$sb.Append("<p:spPr>$(Get-Xfrm $cxOf[$id] $ly 0 ($bottom - $ly))<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom><a:ln w=`"9525`"><a:solidFill><a:srgbClr val=`"9CA3AF`"/></a:solidFill><a:prstDash val=`"dash`"/></a:ln></p:spPr></p:cxnSp>")
+    }
+    $lh = Get-LineHeight $m['sz']
+    $y = $y0 + $m['headH'] + 12
+    for ($r = 0; $r -lt $rg['rows'].Count; $r++) {
+        $row = $rg['rows'][$r]; $rh = [double]$m['rowH'][$r] + $extra
+        $txt = Get-SeqText $row
+        $sp = Get-SeqSpan $rg $row $colW
+        if ($row['k'] -eq 'msg') {
+            $xa = [double]$cxOf[[string]$row['a']]; $xb = [double]$cxOf[[string]$row['b']]
+            $ln = '<a:ln w="12700"><a:solidFill><a:srgbClr val="374151"/></a:solidFill>'
+            if ($row['dashed']) { $ln += '<a:prstDash val="dash"/>' }
+            $ln += "<a:tailEnd type=`"$(if ($row['open']) { 'arrow' } else { 'triangle' })`"/></a:ln>"
+            if ($sp[1] -eq 'self') {
+                $ay = $y + $rh - 22
+                [void]$sb.Append((Get-CurveXml @($xa, $ay, ($xa + 44), ($ay - 4), ($xa + 44), ($ay + 18), ($xa + 2), ($ay + 14)) $ln))
+                $tw = [double]$sp[0] + 8; $th = $rh - 26
+                $tx = [Math]::Max($x0, [Math]::Min($x0 + $pl['w'] - $tw, $xa - $tw / 2 + 22))
+                if ($txt) { [void]$sb.Append((Get-SeqLabelXml $tx ($y + 2) $tw $th $txt $m['sz'] 'l')) }
+            } else {
+                $ay = $y + $rh - 7
+                $id = Next-Id; $script:Stat.connectors++
+                $flip = $(if ($xb -lt $xa) { ' flipH="1"' } else { '' })
+                [void]$sb.Append("<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=`"$id`" name=`"Message $id`"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>$(Get-Xfrm ([Math]::Min($xa, $xb)) $ay ([Math]::Abs($xb - $xa)) 0 'a:xfrm' $flip)<a:prstGeom prst=`"straightConnector1`"><a:avLst/></a:prstGeom>$ln</p:spPr></p:cxnSp>")
+                $tw = [Math]::Abs($xb - $xa) - 10
+                if ($txt) { [void]$sb.Append((Get-SeqLabelXml ([Math]::Min($xa, $xb) + 5) ($y + 1) $tw ($ay - $y - 3) $txt $m['sz'] 'ctr')) }
+            }
+        } else {
+            $ix = @($row['ids'] | ForEach-Object { [double]$cxOf[[string]$_] })
+            $lo = ($ix | Measure-Object -Minimum).Minimum; $hi = ($ix | Measure-Object -Maximum).Maximum
+            $nw = [double]$sp[0] + 16
+            if ($row['w'] -eq 'left of') { $nx = $lo - 8 - $nw }
+            elseif ($row['w'] -eq 'right of') { $nx = $hi + 8 }
+            else { $nx = ($lo + $hi) / 2 - $nw / 2 }
+            $nx = [Math]::Max($x0, [Math]::Min($x0 + $pl['w'] - $nw, $nx))
+            $paras = "<a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $txt $m['sz'] (Get-Solid '1F2937'))</a:p>"
+            [void]$sb.Append((Get-BoxXml 'Note' $nx ($y + 4) $nw ($rh - 8) $GEOM_RECT (Get-Solid 'FEF9C3') '<a:ln w="9525"><a:solidFill><a:srgbClr val="CA8A04"/></a:solidFill></a:ln>' $bp $paras))
+        }
+        $y += $rh
+    }
+    return $sb.ToString()
+}
+function Get-SeqLabelXml([double]$x, [double]$y, [double]$w, [double]$h, [string]$Text, [int]$Sz, [string]$Algn) {
+    $id = Next-Id; $script:Stat.shapes++
+    return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Label $id`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm $x $y $w ([Math]::Max(8, $h)))<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>" +
+        "<p:txBody><a:bodyPr wrap=`"square`" lIns=`"0`" tIns=`"0`" rIns=`"0`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"b`"/><a:lstStyle/><a:p><a:pPr algn=`"$Algn`"/>$(Get-RunsXml $Text $Sz (Get-Solid '1F2937'))</a:p></p:txBody></p:sp>"
 }
 
 function Get-RegionXml($pl, [double]$s) {
@@ -1434,6 +1907,7 @@ function Get-RegionXml($pl, [double]$s) {
         'quote' { return Get-QuoteXml $pl $s }
         'image' { return Get-ImageXml $pl }
         'diagram' { return Get-DiagramXml $pl }
+        'sequence' { return Get-SequenceXml $pl $s }
     }
     return ''
 }
@@ -1446,6 +1920,7 @@ function Get-RegionLabel($rg) {
         'quote' { return 'callout' }
         'image' { return 'picture' }
         'diagram' { return "diagram($($rg['nodes'].Count) nodes, $($rg['edges'].Count) links)" }
+        'sequence' { return "sequence($($rg['parts'].Count) participants, $($rg['rows'].Count) rows)" }
     }
     return [string]$rg['t']
 }

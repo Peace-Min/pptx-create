@@ -149,7 +149,7 @@ Assert (([regex]::Matches($r.Text, 'split into 2 slides')).Count -eq 2) 'both sp
 Assert ($r.Text -match 'WARN line \d+ slide \d+: picture not found: no-such-file\.png') 'a missing picture is reported with its line and slide'
 Assert ($r.Text -match 'a web picture cannot be fetched') 'a web picture is reported'
 Assert ($r.Text -match 'deeper than 3 levels') 'too-deep lists are reported'
-Assert ($r.Text -match 'only Mermaid flowcharts') 'an unsupported Mermaid diagram is reported'
+Assert ($r.Text -notmatch 'only Mermaid flowchart') 'a Mermaid sequenceDiagram is no longer refused'
 if (Test-Path -LiteralPath $o1) {
     $p = Read-Pptx $o1
     Assert ((Count-Nodes $p 2 "$BODY1//a:p") + (Count-Nodes $p 3 "$BODY1//a:p") -eq 26) 'all 26 list paragraphs survive the split'
@@ -163,7 +163,7 @@ if (Test-Path -LiteralPath $o1) {
     Assert ((Count-Nodes $p 9 "//a:latin[@typeface='Consolas']") -ge 5) 'the code block is monospaced, one paragraph per line'
     Assert ((Count-Nodes $p 10 '//p:cxnSp') -eq 3 -and (Count-Nodes $p 10 '//p:sp/p:spPr/a:custGeom') -eq 1) 'a return arrow between two joined boxes is a curve, not a line on top of the first arrow'
     Assert ((Count-Nodes $p 11 '//p:cxnSp') -eq 3 -and (Count-Nodes $p 11 '//p:sp/p:spPr/a:custGeom') -eq 1) 'the Mermaid diagram has 3 connectors and 1 curved return arrow'
-    Assert ((Count-Nodes $p 12 '//p:cxnSp') -eq 0) 'the unsupported Mermaid block stayed code'
+    Assert ((Count-Nodes $p 12 "//p:cNvPr[starts-with(@name,'Participant')]") -eq 2 -and (Count-Nodes $p 12 "//p:cNvPr[starts-with(@name,'Message')]") -eq 1) 'the Mermaid sequenceDiagram is drawn: 2 participants, 1 message arrow'
     $bw = [long]$p.Xml[13].SelectSingleNode("$BODY1/p:spPr/a:xfrm/a:ext/@cx", $p.Ns[13]).Value
     $tx = [long]$p.Xml[13].SelectSingleNode('//p:graphicFrame/p:xfrm/a:off/@x', $p.Ns[13]).Value
     Assert ($bw -lt 6096000 -and $tx -gt 6000000) 'layout: two-column puts the list left and the table right'
@@ -285,6 +285,137 @@ if (Test-Path -LiteralPath $o) {
     Assert ($xs.Count -eq 2 -and $ys.Count -eq 2) 'a closed loop of 4 states is laid out as a 2 x 2 ring'
     Assert (Test-IdsUnique $p) 'shape ids are unique'
     Assert (Test-InsideSlide $p) 'every object is inside the slide'
+}
+
+# Boxes, labels and notes of a drawing must not cover each other (1 pt of slack).
+function Test-NoOverlap($Info) {
+    foreach ($n in $Info.Xml.Keys) {
+        $rects = New-Object System.Collections.ArrayList
+        foreach ($sp in $Info.Xml[$n].SelectNodes("//p:sp[p:nvSpPr/p:cNvPr[starts-with(@name,'Node ') or starts-with(@name,'Label ') or starts-with(@name,'Participant ') or starts-with(@name,'Note ') or starts-with(@name,'Start ') or starts-with(@name,'End ')]]", $Info.Ns[$n])) {
+            $off = $sp.SelectSingleNode('p:spPr/a:xfrm/a:off', $Info.Ns[$n]); $ext = $sp.SelectSingleNode('p:spPr/a:xfrm/a:ext', $Info.Ns[$n])
+            $name = $sp.SelectSingleNode('p:nvSpPr/p:cNvPr/@name', $Info.Ns[$n]).Value
+            [void]$rects.Add(@{ n = $name; l = [long]$off.GetAttribute('x') / 12700.0; t = [long]$off.GetAttribute('y') / 12700.0; r = ([long]$off.GetAttribute('x') + [long]$ext.GetAttribute('cx')) / 12700.0; b = ([long]$off.GetAttribute('y') + [long]$ext.GetAttribute('cy')) / 12700.0 })
+        }
+        for ($i = 0; $i -lt $rects.Count; $i++) {
+            for ($j = $i + 1; $j -lt $rects.Count; $j++) {
+                $a = $rects[$i]; $b = $rects[$j]
+                if ($a.l -lt $b.r - 1 -and $b.l -lt $a.r - 1 -and $a.t -lt $b.b - 1 -and $b.t -lt $a.b - 1) { Write-Host "    overlap: slide $n '$($a.n)' and '$($b.n)'"; return $false }
+            }
+        }
+    }
+    return $true
+}
+
+Write-Host '[6c] sequence diagrams: participants, lifelines, messages, notes, numbering, split'
+$f = Write-Deck 'seq.md' ("## Login`n``````sequence`nautonumber`nparticipant U as User`nparticipant W as Web server`nparticipant A as Auth`nU -> W: login request`nW -> A: check token`nA --> W: ok`nNote over W,A: tokens live 10 minutes`nW -> W: write log`nW --> U: welcome`n``````")
+$o = Join-Path $work 'seq.pptx'
+$r = Invoke-Tool @('-Path', $f, '-OutFile', $o)
+Assert ($r.Code -eq 0 -and $r.Text -match 'sequence\(3 participants, 6 rows\)' -and $r.Text -match 'warnings=0') 'a sequence block is read: 3 participants, 5 messages and 1 note, no warnings'
+if (Test-Path -LiteralPath $o) {
+    $p = Read-Pptx $o
+    Assert ((Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'Participant')]") -eq 3) '3 participant boxes'
+    Assert ((Count-Nodes $p 1 "//p:cxnSp[p:nvCxnSpPr/p:cNvPr[starts-with(@name,'Lifeline')]]/p:nvCxnSpPr/p:cNvCxnSpPr/a:stCxn") -eq 3) 'each lifeline is glued under its participant box'
+    Assert ((Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'Message')]") -eq 4 -and (Count-Nodes $p 1 '//p:sp/p:spPr/a:custGeom') -eq 1) '4 message arrows and 1 loop for the message to itself'
+    Assert ((Count-Nodes $p 1 "//p:cxnSp[p:nvCxnSpPr/p:cNvPr[starts-with(@name,'Message')]]//a:prstDash") -eq 2) 'replies are dashed'
+    Assert ((Get-Texts $p 1) -match '1\. login request' -and (Get-Texts $p 1) -match '5\. welcome') 'autonumber numbers the messages'
+    Assert ((Get-Texts $p 1) -match 'Web server' -and (Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'Note')]") -eq 1) 'the participant alias and the note are drawn'
+    Assert (Test-NoOverlap $p) 'nothing covers anything else'
+}
+$long = "## Long`n``````mermaid`nsequenceDiagram`nautonumber`n" + ((1..24 | ForEach-Object { "A->>B: step $_" }) -join "`n") + "`n``````"
+$r = Invoke-Tool @('-Path', (Write-Deck 'seqlong.md' $long), '-OutFile', (Join-Path $work 'seqlong.pptx'))
+Assert ($r.Code -eq 0 -and $r.Text -match 'split into 2 slides') 'a long sequence is split over slides and reported'
+if ($r.Code -eq 0) {
+    $p = Read-Pptx (Join-Path $work 'seqlong.pptx')
+    Assert ((Count-Nodes $p 2 "//p:cNvPr[starts-with(@name,'Participant')]") -eq 2 -and ((Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'Message')]") + (Count-Nodes $p 2 "//p:cNvPr[starts-with(@name,'Message')]")) -eq 24) 'the header is drawn again and all 24 messages survive'
+    Assert ((Get-Texts $p 2) -match '24\. step 24') 'the numbers run on over the split'
+}
+$j = '{ "slides": [ { "title": "J", "blocks": [ { "type": "sequence", "participants": ["A", "B"], "messages": [ { "from": "A", "to": "B", "text": "ask" }, { "from": "B", "to": "A", "text": "answer", "reply": true } ] } ] } ] }'
+$r = Invoke-Tool @('-Path', (Write-Deck 'seq.json' $j), '-Check')
+Assert ($r.Code -eq 0 -and $r.Text -match 'sequence\(2 participants, 2 rows\)') 'a JSON sequence block gives the same drawing'
+
+Write-Host '[6d] Mermaid state diagram and flowchart extras'
+$f = Write-Deck 'st.md' ("## S`n``````mermaid`nstateDiagram-v2`n[*] --> Idle`nIdle --> Busy : job`nBusy --> Done : finish`nDone --> Idle : reset`nBusy : works on one job`nDone --> [*]`n``````")
+$o = Join-Path $work 'st.pptx'
+$r = Invoke-Tool @('-Path', $f, '-OutFile', $o)
+Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0') 'a Mermaid state diagram is read without warnings'
+if (Test-Path -LiteralPath $o) {
+    $p = Read-Pptx $o
+    Assert ((Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'Start')]") -eq 1 -and (Count-Nodes $p 1 "//p:cNvPr[starts-with(@name,'End')]") -eq 1) '[*] becomes a start dot and an end dot'
+    Assert ((Count-Nodes $p 1 "//p:sp[p:spPr/a:prstGeom[@prst='roundRect']]") -eq 3) '3 state boxes, the dots are not boxes'
+    Assert ((Get-Texts $p 1) -match 'works on one job' -and (Get-Texts $p 1) -match 'job\|' -or (Get-Texts $p 1) -match 'job') 'the state description and the labels are kept'
+    Assert (Test-NoOverlap $p) 'nothing covers anything else'
+}
+$f = Write-Deck 'fl.md' ("## F`n``````mermaid`nflowchart LR`n  A[Collect] -- raw --> B[Clean]`n  B --> C[Load]`n  C --> D[Report]`n  A --> D`n``````")
+$o = Join-Path $work 'fl.pptx'
+$r = Invoke-Tool @('-Path', $f, '-OutFile', $o)
+Assert ($r.Code -eq 0 -and $r.Text -match 'diagram\(4 nodes, 4 links\)' -and $r.Text -match 'warnings=0') 'A -- text --> B is a labelled arrow, not a box called text'
+if (Test-Path -LiteralPath $o) {
+    $p = Read-Pptx $o
+    Assert ((Count-Nodes $p 1 '//p:sp/p:spPr/a:custGeom') -eq 1) 'the arrow that would run over two boxes is routed round them'
+    Assert ((Get-Texts $p 1) -match 'raw' -and (Test-NoOverlap $p)) 'its label is kept and nothing overlaps'
+}
+
+Write-Host '[6e] self-check: what was misread or will look wrong is reported (and good input is not)'
+$cases = @(
+    @{ n = 'a box name that holds arrow text'; d = "## X`n``````diagram`nA -> B | C`n``````"; w = 'still holds arrow text' },
+    @{ n = 'a label without a space after the colon'; d = "## X`n``````diagram`nA -> B:label`n``````"; w = 'holds a colon' },
+    @{ n = 'one state written two ways'; d = "## X`n``````diagram`nStart -> Run`nRun -> start`n``````"; w = 'differ only in spaces or case' },
+    @{ n = 'a box with no arrow'; d = "## X`n``````diagram`nA -> B`nC`n``````"; w = "'C' has no arrow" },
+    @{ n = 'a sequence line that was not understood'; d = "## X`n``````sequence`nA -> B: hi`nA => B hi`n``````"; w = 'was not understood' },
+    @{ n = 'a participant that sends nothing'; d = "## X`n``````sequence`nparticipant Zed`nA -> B: hi`n``````"; w = "'Zed' sends and receives nothing" },
+    @{ n = 'a table row with too many cells'; d = "## X`n| a | b |`n|---|---|`n| 1 | x | y |`n"; w = 'has 3 cells but the header has 2' },
+    @{ n = 'an unpaired bold mark'; d = "## X`n- **open bold`n"; w = 'unpaired \*\*' },
+    @{ n = 'a last card that swallowed the lines after it'; d = "## X`n### A`n- a`n### B`n- b`n- c`n- d`n- e`n- f`n"; w = 'last ### card holds 5 lines' },
+    @{ n = 'an unsupported Mermaid kind'; d = "## X`n``````mermaid`npie`n  ""a"" : 1`n``````"; w = 'kept as code' }
+)
+foreach ($c in $cases) {
+    $r = Invoke-Tool @('-Path', (Write-Deck 'lint.md' $c.d), '-Check')
+    Assert ($r.Code -eq 0 -and $r.Text -match ('WARN line \d+.*' + $c.w)) ("reported: " + $c.n)
+}
+$clean = @(
+    @{ n = 'name[CODE] boxes and labels with colons and brackets'; d = "## X`n``````diagram`nIdle[IDLE] -> Run[RUN]: start(): go`nRun -> Idle: stop [now]`n``````" },
+    @{ n = 'escaped marks and a pipe inside a cell'; d = "## X`n- 2 \*\* 3 and a \`` tick`n`n| a | b |`n|---|---|`n| x \| y | z |`n" },
+    @{ n = 'cards closed with <!-- /cards -->'; d = "## X`n### A`n- a`n### B`n- b`n<!-- /cards -->`n- c`n- d`n- e`n- f`n" }
+)
+foreach ($c in $clean) {
+    $r = Invoke-Tool @('-Path', (Write-Deck 'clean.md' $c.d), '-Check')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0') ("not reported: " + $c.n)
+}
+
+Write-Host '[6f] corpus: every deck in tests\corpus\pptx-create keeps the common rules'
+# A corpus deck may name the warnings it expects in a comment: <!-- expect-warn: regex -->
+foreach ($deckFile in (Get-ChildItem -LiteralPath (Join-Path $repo 'tests\corpus\pptx-create') -File | Where-Object { $_.Extension -in '.md', '.json' })) {
+    $o = Join-Path $work ($deckFile.BaseName + '-corpus.pptx')
+    $r = Invoke-Tool @('-Path', $deckFile.FullName, '-OutFile', $o)
+    $allow = @([regex]::Matches([IO.File]::ReadAllText($deckFile.FullName), '<!--\s*expect-warn:\s*(.+?)\s*-->') | ForEach-Object { $_.Groups[1].Value })
+    $bad = @(($r.Text -split "`n") | Where-Object { $_ -match '^WARN ' } | Where-Object { $line = $_; -not @($allow | Where-Object { $line -match $_ }).Count })
+    foreach ($b in $bad) { Write-Host "    unexpected: $b" }
+    Assert ($r.Code -eq 0 -and $bad.Count -eq 0) "$($deckFile.Name): builds with no unexpected warning"
+    if (Test-Path -LiteralPath $o) {
+        $p = Read-Pptx $o
+        Assert ((Test-IdsUnique $p) -and (Test-InsideSlide $p) -and (Test-NoOverlap $p)) "$($deckFile.Name): ids unique, everything inside the slide, nothing covers anything else"
+    }
+}
+
+Write-Host '[6g] documentation: every Markdown example in the skill builds without a warning'
+# the examples name a picture chart.png; give them one
+Copy-Item -LiteralPath (Join-Path $repo 'skills\pptx-create\assets\samples\sample-chart.png') -Destination (Join-Path $work 'chart.png')
+foreach ($doc in @('skills\pptx-create\SKILL.md', 'skills\pptx-create\references\deck-markdown.md')) {
+    $lines = [IO.File]::ReadAllLines((Join-Path $repo $doc), [Text.Encoding]::UTF8)
+    $k = 0; $no = 0
+    while ($k -lt $lines.Count) {
+        if ($lines[$k] -match '^(`{3,})markdown\s*$') {
+            $fence = $Matches[1]; $start = $k + 1; $body = New-Object System.Collections.ArrayList; $k++
+            while ($k -lt $lines.Count -and $lines[$k] -ne $fence) { [void]$body.Add($lines[$k]); $k++ }
+            $no++
+            $text = $body -join "`n"
+            if ($text -notmatch '(?m)^#{1,2}\s') { $text = "## Example`n" + $text }
+            $r = Invoke-Tool @('-Path', (Write-Deck 'doc-example.md' $text), '-Check')
+            Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0') "$doc example $no (line $start) builds with no warning"
+            if ($r.Text -notmatch 'warnings=0') { ($r.Text -split "`n") | Where-Object { $_ -match '^WARN' } | ForEach-Object { Write-Host "    $_" } }
+        }
+        $k++
+    }
 }
 
 Write-Host '[7] failures end with RESULT: FAIL and the right exit code'

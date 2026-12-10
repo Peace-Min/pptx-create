@@ -1,6 +1,6 @@
 ---
 name: pptx-create
-description: PowerPoint(.pptx) 파일을 만든다. 메모, 브레인스토밍 내용, 대화 내용, 문서, 이미 있는 .md 파일 어느 것이든 받아 편집 가능한 PPTX로 만든다. 내용만 적은 Markdown 덱 파일을 쓰면 도구가 배치를 정해 제목 틀, 글머리 목록, 표, 카드, 그림, 도식(상자와 화살표), 발표자 노트가 든 PPTX를 만든다. 결과물은 그림이 아니라 PowerPoint에서 고칠 수 있는 개체다. 사용자가 "pptx 만들어줘", "ppt 만들어줘", "ppt로 뽑아줘", "이 내용으로 장표 만들어줘", "발표자료 만들어줘", "브레인스토밍한 걸 ppt로", "정리해서 슬라이드로", "이 md를 ppt로", "이 html을 ppt로" 같은 요청을 하면 반드시 이 스킬을 사용한다. python-pptx 같은 라이브러리가 없는 폐쇄망과 오프라인 환경에서도 만든다. Windows PowerShell 5.1만 있으면 되고 설치할 것이 없으며 브라우저도 필요 없다.
+description: PowerPoint(.pptx) 파일을 만든다. 메모, 브레인스토밍 내용, 대화 내용, 문서, 이미 있는 .md 파일 어느 것이든 받아 편집 가능한 PPTX로 만든다. 내용만 적은 Markdown 덱 파일을 쓰면 도구가 배치를 정해 제목 틀, 글머리 목록, 표, 카드, 그림, 도식(상자와 화살표, 상태 전이도, 시퀀스), 발표자 노트가 든 PPTX를 만든다. 결과물은 그림이 아니라 PowerPoint에서 고칠 수 있는 개체다. 사용자가 "pptx 만들어줘", "ppt 만들어줘", "ppt로 뽑아줘", "이 내용으로 장표 만들어줘", "발표자료 만들어줘", "브레인스토밍한 걸 ppt로", "정리해서 슬라이드로", "이 md를 ppt로", "이 html을 ppt로" 같은 요청을 하면 반드시 이 스킬을 사용한다. python-pptx 같은 라이브러리가 없는 폐쇄망과 오프라인 환경에서도 만든다. Windows PowerShell 5.1만 있으면 되고 설치할 것이 없으며 브라우저도 필요 없다.
 ---
 
 # PPTX 만들기
@@ -78,6 +78,17 @@ Note: 수치는 잠정치다.
 구매 단가를 재협상한다.
 ````
 
+시스템 사이에 메시지가 오가는 순서는 ` ```sequence ` 블록(`A -> B: 요청`, 응답은 `B --> A: 응답`)으로 쓴다. 표로 바꾸지 않는다.
+
+### 이미 있는 문서를 옮길 때: 원본 대조
+
+HTML, 보고서, 설계서처럼 원본이 있으면 덱 파일을 쓰기 **전과 후에** 대조한다.
+
+1. **쓰기 전에 원본의 목록을 만든다.** 원본에 있는 도식(상자와 화살표 그림, 상태 전이도, 시퀀스 그림), 표, 그림을 하나씩 적고, 도식은 상자 수와 화살표 수, 표는 행 수를 센다. 탭이나 접힌 영역에 숨은 내용도 센다.
+2. **하나씩 대응시킨다.** 도식은 ` ```diagram `, 시퀀스 그림은 ` ```sequence `, 표는 파이프 표, 그림 파일은 `![](...)`로 옮긴다. 다른 형태로 바꾸지 않는다.
+3. **실행한 뒤 도구가 출력한 장별 목록과 맞춘다.** `slide N : ... diagram(4 nodes, 7 links)`, `sequence(3 participants, 6 rows)`, `table(5x3)`의 숫자가 1번에서 센 숫자와 같아야 한다. 다르면 덱 파일을 고친다.
+4. **옮기지 못한 것은 숨기지 않는다.** 덱 문법으로 그릴 수 없는 것(차트, 사진이 아닌 그림, 동작)은 사용자에게 무엇을 어떻게 바꿨는지 알린다.
+
 ### 장표답게 쓰는 요령
 
 - 한 장에 한 가지 이야기만 담는다. 목록은 **한 장에 3개에서 6개**가 알맞다.
@@ -121,6 +132,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `two columns do not fit` | 두 단에 안 들어가 위아래로 쌓였다 | 글을 줄인다 |
 | `title needs more than two lines` | 제목이 너무 길다 | 제목을 줄인다 |
 | `taller than one slide` | 나눌 수 없는 덩어리가 넘친다 | 그 부분을 줄이거나 두 장으로 나눈다 |
+| `diagram box '...' still holds arrow text`, `holds a colon`, `holds a bracket` | 도식의 한 줄을 잘못 읽어 상자가 늘었다 | 그 줄을 `A -> B: 글자` 꼴로 고친다. 콜론 뒤에 한 칸 띄운다 |
+| `differ only in spaces or case`, `has no arrow` | 같은 상자를 다르게 쓰거나 이름에 오타가 있다 | 이름을 한 가지로 맞춘다 |
+| `runs over another box`, `covers a box` | 도식이 붐빈다 | 화살표 글자를 줄이거나 도식을 두 개로 나눈다 |
+| `sequence line was not understood`, `sends and receives nothing` | 시퀀스 줄의 문법 오류나 참여자 이름 오타 | `A -> B: 글자` 꼴로 고치고 이름을 맞춘다 |
+| `table row has N cells` | 칸 안의 `\|`를 칸 나눔으로 읽었거나 칸이 빠졌다 | 칸 안의 `\|`는 `\|`로 쓰고 빈 칸도 `\|`로 닫는다 |
+| `unpaired **` | 굵게 표시가 닫히지 않아 기호가 그대로 보인다 | 짝을 맞춘다 |
+| `the last ### card holds` | 카드 뒤에 쓴 목록이 마지막 카드에 붙었다 | 그 목록 앞에 `<!-- /cards -->`를 넣는다 |
+| `only Mermaid flowchart, stateDiagram and sequenceDiagram` | 그릴 수 없는 Mermaid 종류다 | ` ```diagram `이나 표로 다시 쓴다 |
+
+**경고를 무시하고 끝내지 않는다.** 위 경고는 대부분 결과물이 깨졌다는 뜻이다. 고친 뒤 다시 실행해 `warnings=0`이나 그대로 둬도 되는 경고(`split into`, `picture not found`)만 남았을 때 끝낸다.
 
 사용자에게 **편집 범위**도 알린다. 제목과 본문은 PowerPoint 제목 틀과 본문 틀이라 개요 보기에 잡히고 Tab으로 글머리 수준이 바뀐다. 표는 PowerPoint 표라 행과 열을 추가할 수 있다. 도식의 상자를 옮기면 화살표가 따라온다.
 
