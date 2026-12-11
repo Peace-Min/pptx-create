@@ -32,5 +32,4 @@ graph TD
     s6 --> s7[종료 요청]
     s7 --> s8[자원 해제]
 ```
-
 <!-- expect-warn: covers a box -->

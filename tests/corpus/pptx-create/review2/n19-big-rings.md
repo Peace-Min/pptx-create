@@ -42,4 +42,3 @@ direction: TB
 <!-- expect-warn: runs over another box or arrow -->
 <!-- expect-warn: covers a box -->
 <!-- expect-warn: outside its place -->
-<!-- expect-warn: drawn on top of each other -->

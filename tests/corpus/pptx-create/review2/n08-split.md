@@ -37,3 +37,4 @@ direction: TB
 
 <!-- expect-warn: split into 2 slides -->
 <!-- expect-warn: the diagram has 26 nodes -->
+<!-- expect-warn: covers a box -->

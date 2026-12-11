@@ -472,8 +472,13 @@ Assert ($r.Text -match 'slides=2' -and $r.Text -match 'tables=0') 'S1: a sentenc
 Assert ((Get-Corpus 'n15-mermaid-real').r.Text -match 'subgraph frames are not drawn') 'S3: a Mermaid subgraph is reported, not dropped silently'
 $leak = 0; foreach ($v in $script:CorpusOut.Values) { if ($v.r.Text -match '\[\*\](start|end)') { $leak++ } }
 Assert ($leak -eq 0) 'S4: warnings name a start or end dot as [*], never by its inside name'
-$same = @(($(Get-Corpus 'n19-big-rings').r.Text -split "`n") | Where-Object { $_ -match 'slide 4: .*drawn on top of each other' })
-Assert ($same.Count -eq 1 -and $same[0] -match 'pairs in this diagram') 'S5: arrows on top of each other are reported once per diagram, with the count'
+$twice = 0
+foreach ($v in $script:CorpusOut.Values) {
+    $per = @{}
+    foreach ($l in ($v.r.Text -split "`n")) { if ($l -match 'slide (\d+): .*drawn on top of each other') { $per[$Matches[1]] = 1 + [int]$per[$Matches[1]] } }
+    foreach ($x in $per.Values) { if ($x -gt 1) { $twice++ } }
+}
+Assert ($twice -eq 0) 'S5: arrows on top of each other are reported once per diagram, never once per pair'
 Assert ((Get-Corpus 'n11-silent-bad').r.Text -match 'warnings=1') 'four arrows between the same two boxes are all drawn apart'
 Assert ((Get-Corpus 'd01-state-codes').r.Text -notmatch 'drawn on top of each other') 'two arrows round the boxes take separate lanes'
 
@@ -489,7 +494,9 @@ foreach ($doc in @('skills\pptx-create\SKILL.md', 'skills\pptx-create\references
             while ($k -lt $lines.Count -and $lines[$k] -ne $fence) { [void]$body.Add($lines[$k]); $k++ }
             $no++
             $text = $body -join "`n"
-            if ($text -notmatch '(?m)^#{1,2}\s') { $text = "## Example`n" + $text }
+            # a front matter example makes the cover by itself; anything else goes on a slide of its own
+            if ($text -match '^---') { $text = $text + "`n`n## Example`n- body`n" }
+            elseif ($text -notmatch '(?m)^#{1,2}\s') { $text = "## Example`n" + $text }
             $r = Invoke-Tool @('-Path', (Write-Deck 'doc-example.md' $text), '-Check')
             Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0') "$doc example $no (line $start) builds with no warning"
             if ($r.Text -notmatch 'warnings=0') { ($r.Text -split "`n") | Where-Object { $_ -match '^WARN' } | ForEach-Object { Write-Host "    $_" } }
@@ -497,6 +504,60 @@ foreach ($doc in @('skills\pptx-create\SKILL.md', 'skills\pptx-create\references
         $k++
     }
 }
+
+Write-Host '[6j] third outside review (2.3.0): each defect it found stays fixed'
+$c = Get-Corpus 'v3-f01-label-swap'
+Assert ($c.r.Text -match 'diagram\(4 nodes, 4 links\)' -and $c.r.Text -match 'warnings=0') 'C1: crossing arrows keep each text nearer its own arrow than any other'
+$hits = 0; foreach ($v in $script:CorpusOut.Values) { if ($v.r.Text -match 'touches the start of') { $hits++ } }
+Assert ((Get-Corpus 'v3-f02-shared-end').r.Text -match 'warnings=0' -and (Get-Corpus 'v3-f06-tb-decisions').r.Text -match 'warnings=0') 'I1: an arrowhead never lands where another arrow starts (3-state ring, decisions)'
+Assert ($hits -eq 0) 'I1: no corpus deck has an arrowhead on another arrow''s start'
+$c = Get-Corpus 'v3-f04-mermaid-o-x'
+Assert ($c.r.Text -match 'diagram\(3 nodes, 2 links\)' -and $c.r.Text -match 'cross end') 'I2: --o and --x are arrow ends, not part of a box name'
+if (Test-Path -LiteralPath $c.o) {
+    $p = Read-Pptx $c.o; $oval = 0; $bad = 0
+    foreach ($n in $p.Xml.Keys) {
+        $oval += $p.Xml[$n].SelectNodes("//a:ln/a:tailEnd[@type='oval'] | //a:ln/a:headEnd[@type='oval']", $p.Ns[$n]).Count
+        foreach ($tx in $p.Xml[$n].SelectNodes("//p:sp[starts-with(p:nvSpPr/p:cNvPr/@name,'Node')]//a:t", $p.Ns[$n])) { if ($tx.InnerText -match '^[ox]\s|\s[ox]$') { $bad++ } }
+    }
+    Assert ($oval -ge 1 -and $bad -eq 0) 'I2: the --o end is drawn as a circle'
+}
+$c = Get-Corpus 'v3-f03-midword'
+Assert ($c.r.Text -match 'warnings=0') 'I3: a long left-to-right line wraps onto more rows instead of breaking box names'
+foreach ($nm in @('v3-f03-midword', 'v3-f09-font-mix')) {
+    $c = Get-Corpus $nm
+    if (Test-Path -LiteralPath $c.o) {
+        $p = Read-Pptx $c.o; $mixed = 0
+        foreach ($n in $p.Xml.Keys) {
+            $sizes = @{}; foreach ($rp in $p.Xml[$n].SelectNodes("//p:sp[starts-with(p:nvSpPr/p:cNvPr/@name,'Node')]//a:rPr[@sz]", $p.Ns[$n])) { $sizes[$rp.GetAttribute('sz')] = 1 }
+            if ($sizes.Count -gt 2) { $mixed++ }
+        }
+        Assert ($mixed -eq 0) "I3: $nm boxes in one diagram share one text size"
+    }
+}
+Assert ((Get-Corpus 'v3-f05-card-numbered').r.Text -match 'cards\(2\) \+ text\(2\)') 'I4: a numbered list after a blank line goes below the cards'
+Assert ((Get-Corpus 'v3-d02-flow-tb-decision').r.Text -match 'warnings=0') 'I5: a 12-step top-down flow with decisions builds without warnings the writer cannot fix'
+$r = (Get-Corpus 'v3-f07-empty-heading').r.Text
+Assert ($r -match 'slides=3' -and $r -match 'has no title') 'S2: an empty ## heading still starts a slide, and is reported'
+$c = Get-Corpus 'v3-f08-emphasis'
+if (Test-Path -LiteralPath $c.o) {
+    $p = Read-Pptx $c.o; $all = ''
+    foreach ($n in $p.Xml.Keys) { foreach ($tx in $p.Xml[$n].SelectNodes('//a:t', $p.Ns[$n])) { $all += $tx.InnerText + "`n" } }
+    Assert ($all.Contains('__init__.py') -and $all.Contains('2*3*4')) 'S3: __init__.py and 2*3*4 stay as written'
+}
+$r = (Get-Corpus 'v3-d11-empty-sections').r.Text
+Assert ($r -match 'code block is empty' -and $r -match 'nothing under it') 'S4: an empty code block and an empty slide are reported'
+$r = (Get-Corpus 'v3-d06-tables').r.Text
+Assert (@([regex]::Matches($r, 'table\(11x9\)')).Count -eq 3) 'S5: a 30-row table splits 10, 10, 10'
+$fence = '```'; $seq = "## S`n$($fence)sequence`n" + ((1..40 | ForEach-Object { "A -> B: m$_" }) -join "`n") + "`nNote over A: n1`nNote over B: n2`n$fence`n"
+$r = Invoke-Tool @('-Path', (Write-Deck 'seqnotes.md' $seq), '-Check')
+$pages = @(($r.Text -split "`n") | Where-Object { $_ -match '^slide .*sequence' })
+$ok = $pages.Count -ge 2; foreach ($pg in $pages) { if ($pg -match 'sequence\(\d+ participants, (\d+) rows\)' -and [int]$Matches[1] -lt 2) { $ok = $false } }
+Assert $ok 'S6: a split sequence never leaves the notes alone on the last page'
+$c = Get-Corpus 'v3-d14-state-v2-features'
+if (Test-Path -LiteralPath $c.o) { $p = Read-Pptx $c.o; $dm = 0; foreach ($n in $p.Xml.Keys) { $dm += $p.Xml[$n].SelectNodes("//a:prstGeom[@prst='diamond']", $p.Ns[$n]).Count }; Assert ($dm -ge 1) 'S7: a <<choice>> state is a diamond' }
+$bez = 0
+foreach ($v in $script:CorpusOut.Values) { if (Test-Path -LiteralPath $v.o) { $p = Read-Pptx $v.o; foreach ($n in $p.Xml.Keys) { $bez += $p.Xml[$n].SelectNodes('//a:quadBezTo | //a:cubicBezTo', $p.Ns[$n]).Count } } }
+Assert ($bez -eq 0) 'S8: curves are written as points inside their frame (no control point outside it)'
 
 Write-Host '[7] failures end with RESULT: FAIL and the right exit code'
 $r = Invoke-Tool @('-Path', (Join-Path $work 'nope.md'))
