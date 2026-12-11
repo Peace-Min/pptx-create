@@ -114,10 +114,15 @@ function Add-DiagramNode($Dg, [string]$Token, [int]$Ln = 0, [string]$Role = '') 
         if (-not $Dg['nodes'].Contains($id)) { $Dg['nodes'][$id] = ''; $Dg['kinds'][$id] = $(if ($Role -eq 'src') { 'start' } else { 'end' }); $Dg['nline'][$id] = $Ln }
         return $id
     }
+    # Mermaid styling (A:::warn) is not drawn: the class name is no part of the box name
+    $t = [regex]::Replace($t, ':::[\w-]+\s*$', '').Trim()
+    if (-not $t) { return $null }
     $id = $t; $label = $t
     $m = $script:NodeRx.Match($t)
     if ($m.Success) {
         $id = $m.Groups['id'].Value.Trim(); $label = $m.Groups['lb'].Value.Trim(); if (-not $label) { $label = $id }
+        # Mermaid slanted boxes [/text/], [\text\], [/text\], [\text/]: the slashes are the shape
+        if ($label -match '^[/\\](.+)[/\\]$') { $label = $Matches[1].Trim() }
         if ($label -ne $id -and $id -notmatch '^[A-Za-z0-9_.\-]+$') { $Dg['subs'][$id] = $label.Trim('"'); $label = $id }
     }
     $label = $label.Trim('"')
@@ -128,9 +133,10 @@ function Add-DiagramNode($Dg, [string]$Token, [int]$Ln = 0, [string]$Role = '') 
 
 # Mermaid writes a link label in the middle of the arrow: A -- text --> B, A -. text .-> B, A == text ==> B
 function Repair-ArrowText([string]$s) {
-    $s = [regex]::Replace($s, '(?<=[^\s-])\s*--\s+(?<t>[^\s|>-][^|>]*?)\s+-->', ' -->|${t}| ')
-    $s = [regex]::Replace($s, '(?<=\S)\s*-\.\s+(?<t>[^|>]+?)\s+\.->', ' -.->|${t}| ')
-    $s = [regex]::Replace($s, '(?<=\S)\s*==\s+(?<t>[^|>=]+?)\s+==>', ' ==>|${t}| ')
+    # (the spaces round the text are optional: A-.text.->B is the same link)
+    $s = [regex]::Replace($s, '(?<=[^\s-])\s*--\s*(?<t>[^\s|>.=-][^|>]*?)\s*-->', ' -->|${t}| ')
+    $s = [regex]::Replace($s, '(?<=\S)\s*-\.\s*(?<t>[^\s|>.-][^|>]*?)\s*\.->', ' -.->|${t}| ')
+    $s = [regex]::Replace($s, '(?<=\S)\s*==\s*(?<t>[^\s|>=][^|>=]*?)\s*==>', ' ==>|${t}| ')
     return $s
 }
 
@@ -462,6 +468,11 @@ function ConvertFrom-DeckMarkdown([string]$Text) {
         }
         if ($line -match '^\s*<!--' -and $line -notmatch '-->') { $inComment = $true; continue }
 
+        # '#Title' with no space is not a heading in Markdown: say so instead of guessing (it may
+        # also be a tag or an issue number written at the start of a line)
+        if ($line -match '^(#{1,6})([^#\s].*)$' -and -not $inNotes) {
+            Add-Warning $ln "the line starts with $($Matches[1]) but has no space after it, so it is not a heading and stays as text. For a heading write '$($Matches[1]) $($Matches[2].Trim())'."
+        }
         # a heading with no text: ## still starts a slide (with no title); ### and below are dropped
         if ($line -match '^(#{1,6})\s*#*\s*$' -and -not $inNotes) {
             if ($Matches[1].Length -le 2) {
@@ -1034,6 +1045,23 @@ function Get-SegmentRegions($Blocks) {
         }
         $n3 = 0; for ($i = $first; $i -lt $end; $i++) { if ($blocks[$i]['t'] -eq 'h3') { $n3++ } }
         if ($n3 -lt 2) { $cards = $false; $end = $blocks.Count; $why = '' }
+        # a top-level numbered list right after the bullets of the last card (no blank line
+        # between) is often the slide's own list run into the card: say so, keep it in the card
+        if ($cards -and $starts.Count -ge 2) {
+            $ls = $starts[$starts.Count - 1]
+            for ($k = $ls + 2; $k -lt $end; $k++) {
+                $p0 = $blocks[$k - 1]; $p1 = $blocks[$k]
+                if ($p0['t'] -eq 'para' -and $p1['t'] -eq 'para' -and $p0['kind'] -eq 'b' -and $p1['kind'] -eq 'n' -and [int]$p1['lvl'] -eq 0 -and -not $p1['gap']) {
+                    if (-not $script:CardWarned.ContainsKey("num$([int]$p1['line'])")) {
+                        $script:CardWarned["num$([int]$p1['line'])"] = 1
+                        # (this says it already: no second warning about the card's length)
+                        $script:CardWarned[[int]$blocks[$ls]['line']] = 1
+                        Add-Warning ([int]$p1['line']) "a numbered list starts right after the bullets of the last ### card, so it was kept inside that card. If it belongs to the slide, not the card, put <!-- /cards --> before it."
+                    }
+                    break
+                }
+            }
+        }
     }
     if ($why -and -not $script:CardWarned.ContainsKey("end$([int]$blocks[$end]['line'])")) {
         $script:CardWarned["end$([int]$blocks[$end]['line'])"] = 1
@@ -1336,7 +1364,38 @@ function Get-DiagramPlan($rg) {
             # only a single line of boxes wraps; two side-by-side lines would get mixed up
             # (a few short branches, two boxes in a layer, still wrap)
             $wide = 0; foreach ($l in $layers) { if ($l.Count -gt 1) { $wide++ } }
-            if ($maxR -le 2 -and $wide -le [Math]::Max(1, [Math]::Floor($nL / 3)) -and $rows * $maxR -le 6) { $wrap = $rows; $perRow = [int][Math]::Ceiling($nL / [double]$rows) }
+            if ($maxR -le 2 -and $wide -le [Math]::Max(1, [Math]::Floor($nL / 3)) -and $rows * $maxR -le 6) {
+                # the turn at a row's end goes between two single boxes: a branch at the turn
+                # puts two boxes in the turn column and the rows get tangled
+                $single = { param([int]$L) return ($L -ge $nL -or $layers[$L].Count -le 1) }
+                $found = 0
+                foreach ($rr in @($rows, ($rows + 1))) {
+                    if ($rr * $maxR -gt 6) { continue }
+                    for ($pr = [int][Math]::Ceiling($nL / [double]$rr); $pr -le $fitN; $pr++) {
+                        if ([Math]::Ceiling($nL / [double]$pr) -ne $rr) { continue }
+                        $ok = $true
+                        for ($cut = $pr; $cut -lt $nL; $cut += $pr) { if (-not ((& $single ($cut - 1)) -and (& $single $cut))) { $ok = $false; break } }
+                        # and the only arrow from one row to the next is the one at the turn: a
+                        # branch that skips across the turn runs over the rows
+                        if ($ok) {
+                            foreach ($e in $edges) {
+                                if (-not $layer.ContainsKey([string]$e['a']) -or -not $layer.ContainsKey([string]$e['b'])) { continue }
+                                $la = [int]$layer[[string]$e['a']]; $lb = [int]$layer[[string]$e['b']]
+                                # an arrow going back is drawn round the rows anyway
+                                if ($lb -le $la) { continue }
+                                if ([Math]::Floor($la / $pr) -eq [Math]::Floor($lb / $pr)) { continue }
+                                $lo2 = [Math]::Min($la, $lb); $hi2 = [Math]::Max($la, $lb)
+                                if (-not ($hi2 -eq $lo2 + 1 -and $hi2 % $pr -eq 0)) { $ok = $false; break }
+                            }
+                        }
+                        if ($ok) { $found = $pr; break }
+                    }
+                    if ($found) { $wrap = $rr; $perRow = $found; break }
+                }
+                # no clean turn: still wrap (one long row of tiny boxes is worse); arrows that
+                # end up crossing are reported by the drawing check
+                if (-not $found) { $wrap = $rows; $perRow = [int][Math]::Ceiling($nL / [double]$rows) }
+            }
         }
     }
     $rg['plan'] = @{ layer = $layer; order = $order; layers = $layers; nL = [Math]::Max(1, $nL); maxR = $maxR; back = $script:DgBack; ring = $ring; chain = $chain; wrap = $wrap; perRow = $perRow }
@@ -1722,6 +1781,7 @@ function Get-CurveXml([double[]]$Coords, [string]$LnXml) {
     for ($q = 1; $q -lt $cp.Count; $q++) { $seg += "<a:lnTo><a:pt x=`"$(E ($cp[$q][0] - $minX))`" y=`"$(E ($cp[$q][1] - $minY))`"/></a:lnTo>" }
     $pp = @("<a:pt x=`"$(E ($cp[0][0] - $minX))`" y=`"$(E ($cp[0][1] - $minY))`"/>")
     $id = Next-Id; $script:Stat.shapes++
+    $script:LastId = $id
     return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Curve $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm $minX $minY $bw $bh)" +
         "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=`"0`" t=`"0`" r=`"r`" b=`"b`"/><a:pathLst><a:path w=`"$(E $bw)`" h=`"$(E $bh)`" fill=`"none`"><a:moveTo>$($pp[0])</a:moveTo>$seg</a:path></a:pathLst></a:custGeom><a:noFill/>$LnXml</p:spPr></p:sp>"
 }
@@ -1738,6 +1798,7 @@ function Get-PolyXml([double[]]$Coords, [string]$LnXml) {
     $seg = "<a:moveTo><a:pt x=`"$(E ($Coords[0] - $minX))`" y=`"$(E ($Coords[1] - $minY))`"/></a:moveTo>"
     for ($q = 2; $q -lt $Coords.Count; $q += 2) { $seg += "<a:lnTo><a:pt x=`"$(E ($Coords[$q] - $minX))`" y=`"$(E ($Coords[$q + 1] - $minY))`"/></a:lnTo>" }
     $id = Next-Id; $script:Stat.shapes++
+    $script:LastId = $id
     return "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Curve $id`"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm $minX $minY $bw $bh)" +
         "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=`"0`" t=`"0`" r=`"r`" b=`"b`"/><a:pathLst><a:path w=`"$(E $bw)`" h=`"$(E $bh)`" fill=`"none`">$seg</a:path></a:pathLst></a:custGeom><a:noFill/>$LnXml</p:spPr></p:sp>"
 }
@@ -1908,7 +1969,14 @@ function Get-DiagramXml($pl) {
         $cellW = $w / $maxR; $cellH = $h / $nL; $nw = [Math]::Min(220.0, $cellW * 0.72); $nh = [Math]::Min(60.0, $cellH * 0.56)
         # arrow texts between the rows need a gap of one text line plus a little, or they sit on the boxes
         $hasLab = $false; foreach ($e in $rg['edges']) { if ([string]$e['label']) { $hasLab = $true; break } }
-        if ($hasLab) { $nh = [Math]::Max(20.0, [Math]::Min($nh, $cellH - ((Get-LineHeight 11) + 4 + 8))) }
+        if ($hasLab) {
+            # a box that sends or takes three or more arrows needs lanes for them in the gap, and
+            # a free band beside the lanes for the arrow text
+            $fanN = @{}; foreach ($e in $rg['edges']) { if ($e['a'] -ne $e['b']) { $fanN["o$($e['a'])"] = 1 + [int]$fanN["o$($e['a'])"]; $fanN["i$($e['b'])"] = 1 + [int]$fanN["i$($e['b'])"] } }
+            $fanMax = 0; foreach ($v in $fanN.Values) { if ([int]$v -gt $fanMax) { $fanMax = [int]$v } }
+            $band = (Get-LineHeight 11) + 4 + 8 + $(if ($fanMax -ge 3) { 12.0 * [Math]::Ceiling(($fanMax - 1) / 2.0) + 6 } else { 0.0 })
+            $nh = [Math]::Max(20.0, [Math]::Min($nh, $cellH - $band))
+        }
     }
     else { $cellW = $w / $perRow; $cellH = $h / ($maxR * $wrap); $nw = [Math]::Min(200.0, $cellW * 0.66); $nh = [Math]::Min(68.0, $cellH * 0.64) }
     $script:DgArea = @{ x0 = [Math]::Max(2.0, $x0 - 4); y0 = [Math]::Max(2.0, $y0 - 4); x1 = [Math]::Min($SW - 2.0, $x0 + $w + 4); y1 = [Math]::Min($SH - 2.0, $y0 + $h + 4) }
@@ -2121,11 +2189,133 @@ function Get-DiagramXml($pl) {
         foreach ($fr in @(0.25, -0.25, 0.38, -0.38)) {
             $dd = $fr * $(if ($site -in @(0, 2)) { [double]$bx['w'] } else { [double]$bx['h'] })
             $nq =$(if ($site -in @(0, 2)) { @(($q[0] + $dd), $q[1]) } else { @($q[0], ($q[1] + $dd)) })
+            # the end stays on the box side, clear of its corners
+            if ($site -in @(0, 2)) { if ($nq[0] -lt $bx['x'] + 8 -or $nq[0] -gt $bx['x'] + $bx['w'] - 8) { continue } }
+            elseif ($nq[1] -lt $bx['y'] + 6 -or $nq[1] -gt $bx['y'] + $bx['h'] - 6) { continue }
             $free = $true
             foreach ($e2 in $ends) { if ([Math]::Abs($e2[0] - $nq[0]) -lt 4 -and [Math]::Abs($e2[1] - $nq[1]) -lt 4) { $free = $false; break } }
             if ($free) { return $nq }
         }
         return $q
+    }
+    # Arrows between two neighbouring layers where a box sends or takes two or more of them (a
+    # decision with its branches, branches meeting again): each arrow gets its own point on the
+    # box side (spread along it, in the order of the boxes at the other end) and its own lane in
+    # the gap, so no two of them share a line and none crosses another's corner.
+    # (worked out in a child scope so its working names do not touch the drawing below)
+    $portElbow = & {
+    $portElbow = @{}
+    if (-not $ring -and -not $snake) {
+        $gaps = @{}; $pairSeen = @{}
+        for ($i = 0; $i -lt $edges.Count; $i++) {
+            $ea = [string]$edges[$i]['a']; $eb = [string]$edges[$i]['b']
+            if ($ea -eq $eb -or -not $box.ContainsKey($ea) -or -not $box.ContainsKey($eb)) { continue }
+            if ($box[$ea].ContainsKey('dot') -or $box[$eb].ContainsKey('dot')) { continue }
+            if ($pairSeen.ContainsKey("$ea|$eb") -or $pairSeen.ContainsKey("$eb|$ea")) { continue }
+            $pairSeen["$ea|$eb"] = 1
+            $la = [int]$plan['layer'][$ea]; $lb = [int]$plan['layer'][$eb]
+            if ($lb -ne $la + 1) { continue }
+            if (-not $gaps.ContainsKey($la)) { $gaps[$la] = New-List }
+            [void]$gaps[$la].Add($i)
+        }
+        foreach ($g in @($gaps.Keys)) {
+            $list = $gaps[$g]; $outs = @{}; $ins = @{}
+            foreach ($i in $list) {
+                $ea = [string]$edges[$i]['a']; $eb = [string]$edges[$i]['b']
+                if (-not $outs.ContainsKey($ea)) { $outs[$ea] = New-List }; [void]$outs[$ea].Add($i)
+                if (-not $ins.ContainsKey($eb)) { $ins[$eb] = New-List }; [void]$ins[$eb].Add($i)
+            }
+            $busy = $false
+            # (two branches still fit as plain arrows that stay glued to their boxes)
+            foreach ($k in $outs.Keys) { if ($outs[$k].Count -gt 2) { $busy = $true } }
+            foreach ($k in $ins.Keys) { if ($ins[$k].Count -gt 2) { $busy = $true } }
+            if (-not $busy) { continue }
+            # along = the axis the layer runs along (x when top-down), across = the gap's axis
+            $ctr = { param($bb) if ($tb) { [double]$bb['cx'] } else { [double]$bb['cy'] } }
+            $pos = @{}
+            foreach ($side in @('s', 'e')) {
+                $grp = $(if ($side -eq 's') { $outs } else { $ins })
+                foreach ($k in $grp.Keys) {
+                    $other = $(if ($side -eq 's') { 'b' } else { 'a' })
+                    $L = @($grp[$k] | Sort-Object { & $ctr $box[[string]$edges[$_][$other]] })
+                    $bb = $box[$k]; $n = $L.Count
+                    $lo = $(if ($tb) { [double]$bb['x'] } else { [double]$bb['y'] }); $len = $(if ($tb) { [double]$bb['w'] } else { [double]$bb['h'] })
+                    for ($q = 0; $q -lt $n; $q++) { $pos["$($L[$q])$side"] = $lo + $len * ($q + 1) / ($n + 1) }
+                }
+            }
+            # a straight arrow with text among the branches: the other branches leave the box
+            # nearer its corners, so the text has room on the straight arrow between them
+            $hasSL = $false
+            foreach ($i in $list) { if ([Math]::Abs($pos["$($i)s"] - $pos["$($i)e"]) -lt 1 -and [string]$edges[$i]['label']) { $hasSL = $true } }
+            if ($hasSL) {
+                foreach ($side in @('s', 'e')) {
+                    $grp = $(if ($side -eq 's') { $outs } else { $ins })
+                    foreach ($k in $grp.Keys) {
+                        $L = @($grp[$k]); $n = $L.Count
+                        if ($n -lt 3) { continue }
+                        $bb = $box[$k]; $c0 = & $ctr $bb
+                        $lo = $(if ($tb) { [double]$bb['x'] } else { [double]$bb['y'] }); $len = $(if ($tb) { [double]$bb['w'] } else { [double]$bb['h'] })
+                        foreach ($i in $L) {
+                            $pv = $pos["$i$side"]
+                            if ([Math]::Abs($pv - $c0) -lt 1) { continue }
+                            # (8pt from the corner, the most a box side allows)
+                            $pos["$i$side"] = $(if ($pv -lt $c0) { $lo + [Math]::Min(8.0, $len / 4) + ($pv - $lo) * 0.25 } else { $lo + $len - [Math]::Min(8.0, $len / 4) - ($lo + $len - $pv) * 0.25 })
+                        }
+                    }
+                }
+            }
+            # the gap between the two layers
+            $near = -1e9; $far = 1e9
+            foreach ($k in $box.Keys) {
+                if (-not $plan['layer'].ContainsKey($k) -or $box[$k].ContainsKey('dot')) { continue }
+                $bb = $box[$k]; $lk = [int]$plan['layer'][$k]
+                if ($lk -eq $g) { $near = [Math]::Max($near, $(if ($tb) { $bb['y'] + $bb['h'] } else { $bb['x'] + $bb['w'] })) }
+                if ($lk -eq $g + 1) { $far = [Math]::Min($far, $(if ($tb) { $bb['y'] } else { $bb['x'] })) }
+            }
+            # lanes: branches out of one box take the lanes nearest that box, the longest first;
+            # branches into one box take the lanes nearest it, the longest last
+            $need = @($list | Where-Object { [Math]::Abs($pos["$($_)s"] - $pos["$($_)e"]) -ge 1 })
+            $keyed = @($need | ForEach-Object {
+                    $ea = [string]$edges[$_]['a']; $eb = [string]$edges[$_]['b']; $len2 = [Math]::Abs($pos["$($_)s"] - $pos["$($_)e"])
+                    $cls = $(if ($outs[$ea].Count -gt 1 -and $ins[$eb].Count -le 1) { 0 } elseif ($ins[$eb].Count -gt 1 -and $outs[$ea].Count -le 1) { 2 } else { 1 })
+                    @{ i = $_; k = $(if ($cls -eq 2) { 2e6 + $len2 } else { $cls * 1e6 - $len2 }) } } | Sort-Object { $_['k'] })
+            $lanes = New-List; $laneOf = @{}
+            foreach ($kk in $keyed) {
+                $i = $kk['i']; $lo2 = [Math]::Min($pos["$($i)s"], $pos["$($i)e"]) - 6; $hi2 = [Math]::Max($pos["$($i)s"], $pos["$($i)e"]) + 6
+                $put = -1
+                for ($q = 0; $q -lt $lanes.Count; $q++) { $free = $true; foreach ($iv in $lanes[$q]) { if ($lo2 -lt $iv[1] -and $iv[0] -lt $hi2) { $free = $false; break } }; if ($free) { $put = $q; break } }
+                if ($put -lt 0) { [void]$lanes.Add((New-List)); $put = $lanes.Count - 1 }
+                [void]$lanes[$put].Add(@($lo2, $hi2)); $laneOf[$i] = $put
+            }
+            $m = $lanes.Count
+            if ($m -gt 0 -and ($far - $near) / ($m + 1) -lt 7) { continue }
+            # a straight arrow with text in the same gap needs a free band for it beside the lanes:
+            # with no room for both, the gap keeps the plain routing
+            $straightLab = $false
+            foreach ($i in $list) { if ([Math]::Abs($pos["$($i)s"] - $pos["$($i)e"]) -lt 1 -and [string]$edges[$i]['label']) { $straightLab = $true } }
+            if ($straightLab -and ($far - $near) -lt ($m + 1) * 10 + (Get-LineHeight 11) + 14) { continue }
+            $onlyOut = $true; $onlyIn = $true
+            foreach ($kk in $keyed) { $ea = [string]$edges[$kk['i']]['a']; $eb = [string]$edges[$kk['i']]['b']; if ($outs[$ea].Count -le 1) { $onlyOut = $false }; if ($ins[$eb].Count -le 1) { $onlyIn = $false } }
+            foreach ($i in $list) {
+                $s0 = $pos["$($i)s"]; $e0 = $pos["$($i)e"]
+                $ea = [string]$edges[$i]['a']; $eb = [string]$edges[$i]['b']
+                $from = $(if ($tb) { $box[$ea]['y'] + $box[$ea]['h'] } else { $box[$ea]['x'] + $box[$ea]['w'] })
+                $to = $(if ($tb) { $box[$eb]['y'] } else { $box[$eb]['x'] })
+                if ([Math]::Abs($s0 - $e0) -lt 1) {
+                    $portElbow[$i] = $(if ($tb) { [double[]]@($s0, $from, $s0, $to) } else { [double[]]@($from, $s0, $to, $s0) })
+                } else {
+                    # branches out of one box stack next to it, branches into one box next to
+                    # that one, so the rest of the gap stays free for the arrow text
+                    $step = [Math]::Min(12.0, ($far - $near) / ($m + 1))
+                    # (with a straight arrow's text in the gap, the lanes stay spread over it, so the
+                    # text has the stretch beside the straight arrow to itself)
+                    $lane = $(if ($onlyOut -and -not $straightLab) { $near + $step * ($laneOf[$i] + 1) } elseif ($onlyIn -and -not $straightLab) { $far - $step * ($m - $laneOf[$i]) } else { $near + ($far - $near) * ($laneOf[$i] + 1) / ($m + 1) })
+                    $portElbow[$i] = $(if ($tb) { [double[]]@($s0, $from, $s0, $lane, $e0, $lane, $e0, $to) } else { [double[]]@($from, $s0, $lane, $s0, $lane, $e0, $to, $e0) })
+                }
+            }
+        }
+    }
+    return $portElbow
     }
     foreach ($i in $order) {
         $e = $edges[$i]
@@ -2218,11 +2408,14 @@ function Get-DiagramXml($pl) {
                         # each end a third of the box toward the other box, so the branch has its own start and
                         # end, apart from a straight arrow at the middle of the same side (no shared trunk)
                         $sg2 = [Math]::Sign($p2[0] - $p1[0]); $ex1 = $p1[0] + $sg2 * $a['w'] * 0.35; $ex2 = $p2[0] - $sg2 * $b['w'] * 0.35
+                        # (each end stays on its own box side)
+                        $ex1 = [Math]::Max($a['x'] + 8, [Math]::Min($a['x'] + $a['w'] - 8, $ex1)); $ex2 = [Math]::Max($b['x'] + 8, [Math]::Min($b['x'] + $b['w'] - 8, $ex2))
                         if (($ex2 - $ex1) * $sg2 -lt 16) { $ex1 = $p1[0]; $ex2 = $p2[0] }
                         $my = ($p1[1] + $p2[1]) / 2; $elbow = [double[]]@($ex1, $p1[1], $ex1, $my, $ex2, $my, $ex2, $p2[1])
                     }
                     elseif (-not $tb -and $s1 -in @(1, 3) -and $s2 -in @(1, 3) -and $ady -gt 20 -and $adx -lt 0.75 * $ady) {
                         $sg2 = [Math]::Sign($p2[1] - $p1[1]); $ey1 = $p1[1] + $sg2 * $a['h'] * 0.3; $ey2 = $p2[1] - $sg2 * $b['h'] * 0.3
+                        $ey1 = [Math]::Max($a['y'] + 6, [Math]::Min($a['y'] + $a['h'] - 6, $ey1)); $ey2 = [Math]::Max($b['y'] + 6, [Math]::Min($b['y'] + $b['h'] - 6, $ey2))
                         if (($ey2 - $ey1) * $sg2 -lt 16) { $ey1 = $p1[1]; $ey2 = $p2[1] }
                         $mx2 = ($p1[0] + $p2[0]) / 2; $elbow = [double[]]@($p1[0], $ey1, $mx2, $ey1, $mx2, $ey2, $p2[0], $ey2)
                     }
@@ -2233,6 +2426,14 @@ function Get-DiagramXml($pl) {
                 }
             }
             else { $p1 = Get-BoxPoint $a $b['cx'] $b['cy']; $p2 = Get-BoxPoint $b $a['cx'] $a['cy'] }
+            # an arrow of a busy gap uses the point and lane worked out for it above
+            if ($portElbow.ContainsKey($i)) {
+                $pe = [double[]]$portElbow[$i]
+                if (-not (Test-PathHit (Get-PolyPoints $pe) $box $ida $idb)) {
+                    $p1 = @($pe[0], $pe[1]); $p2 = @($pe[$pe.Count - 2], $pe[$pe.Count - 1])
+                    $elbow = $(if ($pe.Count -gt 4) { $pe } else { $null })
+                }
+            }
             $ppts = Get-LinePoints $p1[0] $p1[1] $p2[0] $p2[1]
             if ($null -ne $elbow) {
                 $mode = 'routed'
@@ -2249,7 +2450,9 @@ function Get-DiagramXml($pl) {
                 $nx = -($p2[1] - $p1[1]); $ny = ($p2[0] - $p1[0]); $nl = [Math]::Sqrt($nx * $nx + $ny * $ny); if ($nl -lt 1) { $nl = 1 }
                 $nx /= $nl; $ny /= $nl
                 $off = [Math]::Abs($nx) * ($lw / 2 + 4) + [Math]::Abs($ny) * ($lh / 2 + 4)
-                foreach ($t in @(0.5, 0.38, 0.62, 0.28, 0.72)) {
+                # (first the middle of the stretch the arrowhead leaves free, which is 1.5pt short of the middle)
+                $sl = [Math]::Sqrt(($p2[0] - $p1[0]) * ($p2[0] - $p1[0]) + ($p2[1] - $p1[1]) * ($p2[1] - $p1[1])); if ($sl -lt 4) { $sl = 4 }
+                foreach ($t in @((0.5 - 1.5 / $sl), 0.5, 0.38, 0.62, 0.28, 0.72, 0.84, 0.16)) {
                     $mx = $p1[0] + ($p2[0] - $p1[0]) * $t; $my = $p1[1] + ($p2[1] - $p1[1]) * $t
                     [void]$cand.Add(@($mx, $my)); [void]$cand.Add(@(($mx + $nx * $off), ($my + $ny * $off))); [void]$cand.Add(@(($mx - $nx * $off), ($my - $ny * $off)))
                 }
@@ -2285,7 +2488,7 @@ function Get-DiagramXml($pl) {
             $flip = ''
             if ($p2[0] -lt $p1[0] - 0.01) { $flip += ' flipH="1"' }
             if ($p2[1] -lt $p1[1] - 0.01) { $flip += ' flipV="1"' }
-            $id = Next-Id; $script:Stat.connectors++
+            $id = Next-Id; $script:Stat.connectors++; $script:LastId = $id
             $cxn = ''
             if ($glue -and $g1) { $cxn += "<a:stCxn id=`"$($a['sid'])`" idx=`"$s1`"/>" }
             if ($glue -and $g2) { $cxn += "<a:endCxn id=`"$($b['sid'])`" idx=`"$s2`"/>" }
@@ -2304,6 +2507,10 @@ function Get-DiagramXml($pl) {
                     foreach ($dd in @(18, -18, 30, -30)) {
                         $nq = $(if ($vertLeg) { @(($c[$endAt] + $dd), $c[$endAt + 1]) } else { @($c[$endAt], ($c[$endAt + 1] + $dd)) })
                         if (& $clash $nq $role) { continue }
+                        # the end stays on its box side
+                        $bx2 = $(if ($endAt -eq 0) { $a } else { $b })
+                        if ($vertLeg -and ($nq[0] -lt $bx2['x'] + 8 -or $nq[0] -gt $bx2['x'] + $bx2['w'] - 8)) { continue }
+                        if (-not $vertLeg -and ($nq[1] -lt $bx2['y'] + 6 -or $nq[1] -gt $bx2['y'] + $bx2['h'] - 6)) { continue }
                         if ($vertLeg) { $c[$endAt] += $dd; $c[$nbr] += $dd } else { $c[$endAt + 1] += $dd; $c[$nbr + 1] += $dd }
                         $moved = $true; break
                     }
@@ -2316,7 +2523,10 @@ function Get-DiagramXml($pl) {
                 $c = [double[]]$bow['c']; $moved = $false
                 foreach ($endAt in @(0, 4)) {
                     $role = $(if ($endAt -eq 0) { $r1 } else { $r2 }); $bx = $(if ($endAt -eq 0) { $a } else { $b })
-                    if (-not (& $clash @($c[$endAt], $c[$endAt + 1]) $role)) { continue }
+                    # (a curve also moves off a spot where any other arrow ends: two curves into
+                    # one point run on top of each other for their last stretch)
+                    $near0 = $false; foreach ($e2 in $ends) { if ([Math]::Abs($e2[0] - $c[$endAt]) -lt 6 -and [Math]::Abs($e2[1] - $c[$endAt + 1]) -lt 6) { $near0 = $true; break } }
+                    if (-not $near0) { continue }
                     $onTopBottom = ([Math]::Abs($c[$endAt + 1] - $bx['y']) -lt 0.5 -or [Math]::Abs($c[$endAt + 1] - ($bx['y'] + $bx['h'])) -lt 0.5)
                     $nq = & $slide @($c[$endAt], $c[$endAt + 1]) $(if ($onTopBottom) { 0 } else { 1 }) $role $bx
                     $c[$endAt] = [double]$nq[0]; $c[$endAt + 1] = [double]$nq[1]; $moved = $true
@@ -2327,7 +2537,17 @@ function Get-DiagramXml($pl) {
             $ppts = $bow['pts']
             if ($bow.ContainsKey('elbow')) {
                 # on the line or beside it, near the target first (a shared trunk near the source
-                # is no place for one branch's text)
+                # is no place for one branch's text). An arrow of a busy gap: first on the last leg
+                # into its target, the one part that is this arrow's alone.
+                if ($portElbow.ContainsKey($i)) {
+                    $c0 = [double[]]$bow['c']; $n0 = $c0.Count
+                    $mx = ($c0[$n0 - 4] + $c0[$n0 - 2]) / 2; $my = ($c0[$n0 - 3] + $c0[$n0 - 1]) / 2
+                    $legL = [Math]::Abs($c0[$n0 - 1] - $c0[$n0 - 3]) + [Math]::Abs($c0[$n0 - 2] - $c0[$n0 - 4])
+                    # beside the leg (it keeps the arrowhead in sight), on it only when the leg is long
+                    if ($tb) { [void]$cand.Add(@(($mx + $lw / 2 + 4), $my)); [void]$cand.Add(@(($mx - $lw / 2 - 4), $my)) }
+                    else { [void]$cand.Add(@($mx, ($my - $lh / 2 - 4))); [void]$cand.Add(@($mx, ($my + $lh / 2 + 4))) }
+                    if ($legL -ge $(if ($tb) { $lh } else { $lw }) + 14) { [void]$cand.Add(@($mx, $my)) }
+                }
                 foreach ($fr in @(0.5, 0.6, 0.4, 0.72, 0.28, 0.85, 0.15)) {
                     $k = [int][Math]::Round(($ppts.Count - 1) * $fr); $k2 = [Math]::Min($ppts.Count - 1, $k + 1); $k1 = [Math]::Max(0, $k2 - 1)
                     $mx = [double]$ppts[$k][0]; $my = [double]$ppts[$k][1]
@@ -2362,8 +2582,8 @@ function Get-DiagramXml($pl) {
                     if ($off -ne 0 -and $sd -in @('left', 'right')) { continue }
                     $lcs = New-List
                     switch ($sd) {
-                        'top' { $ey = $a['y']; $mx0 = $a['cx'] + $off * $a['w']; $x1 = $mx0 - $a['w'] * 0.14; $x2 = $mx0 + $a['w'] * 0.14; $cc = @($x1, $ey, ($x1 - 16), ($ey - 40), ($x2 + 16), ($ey - 40), $x2, $ey); [void]$lcs.Add(@($mx0, ($ey - 30 - $lh / 2 - 2))); [void]$lcs.Add(@(($x2 + 20 + $lw / 2), ($ey - 22))); [void]$lcs.Add(@(($x1 - 20 - $lw / 2), ($ey - 22))) }
-                        'bottom' { $ey = $a['y'] + $a['h']; $mx0 = $a['cx'] + $off * $a['w']; $x1 = $mx0 - $a['w'] * 0.14; $x2 = $mx0 + $a['w'] * 0.14; $cc = @($x1, $ey, ($x1 - 16), ($ey + 40), ($x2 + 16), ($ey + 40), $x2, $ey); [void]$lcs.Add(@($mx0, ($ey + 30 + $lh / 2 + 2))); [void]$lcs.Add(@(($x2 + 20 + $lw / 2), ($ey + 22))); [void]$lcs.Add(@(($x1 - 20 - $lw / 2), ($ey + 22))) }
+                        'top' { $ey = $a['y']; $mx0 = $a['cx'] + $off * $a['w']; $x1 = $mx0 - $a['w'] * 0.14; $x2 = $mx0 + $a['w'] * 0.14; $cc = @($x1, $ey, ($x1 - 16), ($ey - 40), ($x2 + 16), ($ey - 40), $x2, $ey); [void]$lcs.Add(@($mx0, ($ey - 30 - $lh / 2 - 2))); [void]$lcs.Add(@(($x2 + 12 + $lw / 2), ($ey - 24))); [void]$lcs.Add(@(($x1 - 12 - $lw / 2), ($ey - 24))) }
+                        'bottom' { $ey = $a['y'] + $a['h']; $mx0 = $a['cx'] + $off * $a['w']; $x1 = $mx0 - $a['w'] * 0.14; $x2 = $mx0 + $a['w'] * 0.14; $cc = @($x1, $ey, ($x1 - 16), ($ey + 40), ($x2 + 16), ($ey + 40), $x2, $ey); [void]$lcs.Add(@($mx0, ($ey + 30 + $lh / 2 + 2))); [void]$lcs.Add(@(($x2 + 12 + $lw / 2), ($ey + 24))); [void]$lcs.Add(@(($x1 - 12 - $lw / 2), ($ey + 24))) }
                         'right' { $ex = $a['x'] + $a['w']; $y1 = $a['cy'] - $a['h'] * 0.25; $y2 = $a['cy'] + $a['h'] * 0.25; $cc = @($ex, $y1, ($ex + 40), ($y1 - 12), ($ex + 40), ($y2 + 12), $ex, $y2); [void]$lcs.Add(@(($ex + 34 + $lw / 2), $a['cy'])); [void]$lcs.Add(@(($ex + 24), ($y1 - 12 - $lh / 2))); [void]$lcs.Add(@(($ex + 24), ($y2 + 12 + $lh / 2))) }
                         default { $ex = $a['x']; $y1 = $a['cy'] - $a['h'] * 0.25; $y2 = $a['cy'] + $a['h'] * 0.25; $cc = @($ex, $y1, ($ex - 40), ($y1 - 12), ($ex - 40), ($y2 + 12), $ex, $y2); [void]$lcs.Add(@(($ex - 34 - $lw / 2), $a['cy'])); [void]$lcs.Add(@(($ex - 24), ($y1 - 12 - $lh / 2))); [void]$lcs.Add(@(($ex - 24), ($y2 + 12 + $lh / 2))) }
                     }
@@ -2392,12 +2612,27 @@ function Get-DiagramXml($pl) {
             $ppts = $pick['pts']
             [void]$cand.Add($pick['lc'])
         }
-        [void]$paths.Add(@{ pts = $ppts; a = $ida; b = $idb; head = $head; tail = $tail; line = $eLine })
+        [void]$paths.Add(@{ pts = $ppts; a = $ida; b = $idb; head = $head; tail = $tail; line = $eLine; sid = $script:LastId })
         [void]$ends.Add(@([double]$ppts[0][0], [double]$ppts[0][1], $r1, ($paths.Count - 1)))
         [void]$ends.Add(@([double]$ppts[$ppts.Count - 1][0], [double]$ppts[$ppts.Count - 1][1], $r2, ($paths.Count - 1)))
         if ($lt) { [void]$lreq.Add(@{ lt = $lt; lw = $lw; lh = $lh; cand = $cand; line = $eLine; label = [string]$e['label']; pi = $paths.Count - 1 }) }
     }
     $labInfo = New-List
+    # every arrowhead stays in sight: no arrow text goes over one (it would hide which way the
+    # arrow points)
+    & { foreach ($p in $paths) {
+        $pp = $p['pts']; $nP = $pp.Count
+        foreach ($endAt in @($(if ($p['tail']) { $nP - 1 }), $(if ($p['head']) { 0 }))) {
+            if ($null -eq $endAt) { continue }
+            # the tip of the head, with the 2pt every taken spot keeps around it (a text may end a few
+            # points before an arrowhead, never on it)
+            $back = $(if ($endAt -eq 0) { $pp[[Math]::Min($nP - 1, 2)] } else { $pp[[Math]::Max(0, $nP - 3)] })
+            $tx = [double]$pp[$endAt][0]; $ty = [double]$pp[$endAt][1]
+            $dx = [double]$back[0] - $tx; $dy = [double]$back[1] - $ty; $dl = [Math]::Sqrt($dx * $dx + $dy * $dy); if ($dl -lt 0.01) { $dl = 1 }
+            $hx = $tx + $dx / $dl * 1.5; $hy = $ty + $dy / $dl * 1.5
+            [void]$taken.Add(@(($hx - 1.5), ($hy - 1.5), 3.0, 3.0))
+        }
+    } }
     # Arrow texts go on after every arrow is drawn, so a text can keep clear of all arrows, not
     # only the ones drawn before it: a text lying on another arrow reads as that arrow's text.
     foreach ($rq in $lreq) {
@@ -2421,7 +2656,8 @@ function Get-DiagramXml($pl) {
         if ($null -eq $pick) {
             $pick = $rq['cand'][0]
             foreach ($cc in $rq['cand']) { if (Test-RectFree ($cc[0] - $lw / 2) ($cc[1] - $lh / 2) $lw $lh $box $taken) { $pick = $cc; break } }
-            Add-Warning ([int]$rq['line']) "the arrow text '$($rq['lt'])' covers a box, another arrow or another arrow text, or sits as near another arrow as its own, so it may be read as the wrong arrow's text. Shorten it, or move the detail to the slide text."
+            $rq_lt = [string]$rq['lt']
+            Add-Warning ([int]$rq['line']) "the arrow text '$($rq['lt'])' covers a box, another arrow or another arrow text, or sits as near another arrow as its own, so it may be read as the wrong arrow's text. $(Get-LabelFix $rq_lt)"
             $rq['warned'] = 1
         }
         $lcx = [double]$pick[0]; $lcy = [double]$pick[1]
@@ -2430,7 +2666,7 @@ function Get-DiagramXml($pl) {
         [void]$taken.Add(@(($lcx - $lw / 2), ($lcy - $lh / 2), $lw, $lh))
         [void]$labInfo.Add(@{ r = @(($lcx - $lw / 2), ($lcy - $lh / 2), $lw, $lh); pi = [int]$rq['pi']; lt = [string]$rq['lt']; line = [int]$rq['line']; warned = $rq.ContainsKey('warned') })
         $lid = Next-Id; $script:Stat.shapes++
-        [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($lcx - $lw / 2) ($lcy - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
+        [void]$labels.Append("<p:sp><p:nvSpPr><p:cNvPr id=`"$lid`" name=`"Label $lid of $($paths[[int]$rq['pi']]['sid'])`"/><p:cNvSpPr txBox=`"1`"/><p:nvPr/></p:nvSpPr><p:spPr>$(Get-Xfrm ($lcx - $lw / 2) ($lcy - $lh / 2) $lw $lh)<a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom>$FILL_WHITE</p:spPr>")
         [void]$labels.Append("<p:txBody><a:bodyPr wrap=`"square`" lIns=`"$(E 4)`" tIns=`"$(E 1)`" rIns=`"$(E 4)`" bIns=`"$(E 1)`" rtlCol=`"0`" anchor=`"ctr`"/><a:lstStyle/><a:p><a:pPr algn=`"ctr`"/>$(Get-RunsXml $rq['label'] 11 (Get-Solid '4B5563'))</a:p></p:txBody></p:sp>")
     }
     Test-DrawnDiagram $rg $box $paths $taken $labInfo $ends
@@ -2469,6 +2705,29 @@ function Test-RectOnPaths([double]$x, [double]$y, [double]$w, [double]$h, $Paths
 
 # The check of the finished drawing, independent of how it was laid out: whatever the layout
 # code did, a result that reads wrong is reported. It looks at what will be on the slide.
+# Two lines given as point lists cross (properly, not just touch).
+# What to tell the writer about an arrow text that has no room: a short one cannot be made
+# shorter, so the diagram itself is too crowded there.
+function Get-LabelFix([string]$Text) {
+    if ($Text.Length -le 4) { return 'The diagram is too crowded there for its arrow text: split it into two diagrams, or give it fewer rows.' }
+    return 'Shorten it, or move the detail to the slide text.'
+}
+function Test-PolyCross($P, $Q) {
+    for ($i = 0; $i -lt $P.Count - 1; $i++) {
+        $p1 = $P[$i]; $p2 = $P[$i + 1]
+        $x0 = [Math]::Min($p1[0], $p2[0]); $x1 = [Math]::Max($p1[0], $p2[0]); $y0 = [Math]::Min($p1[1], $p2[1]); $y1 = [Math]::Max($p1[1], $p2[1])
+        for ($j = 0; $j -lt $Q.Count - 1; $j++) {
+            $q1 = $Q[$j]; $q2 = $Q[$j + 1]
+            if ([Math]::Max($q1[0], $q2[0]) -lt $x0 -or [Math]::Min($q1[0], $q2[0]) -gt $x1 -or [Math]::Max($q1[1], $q2[1]) -lt $y0 -or [Math]::Min($q1[1], $q2[1]) -gt $y1) { continue }
+            $d1 = ($q2[0] - $q1[0]) * ($p1[1] - $q1[1]) - ($q2[1] - $q1[1]) * ($p1[0] - $q1[0])
+            $d2 = ($q2[0] - $q1[0]) * ($p2[1] - $q1[1]) - ($q2[1] - $q1[1]) * ($p2[0] - $q1[0])
+            $d3 = ($p2[0] - $p1[0]) * ($q1[1] - $p1[1]) - ($p2[1] - $p1[1]) * ($q1[0] - $p1[0])
+            $d4 = ($p2[0] - $p1[0]) * ($q2[1] - $p1[1]) - ($p2[1] - $p1[1]) * ($q2[0] - $p1[0])
+            if ($d1 * $d2 -lt 0 -and $d3 * $d4 -lt 0) { return $true }
+        }
+    }
+    return $false
+}
 function Test-DrawnDiagram($rg, $Boxes, $Paths, $Labels, $LabInfo, $Ends) {
     $line0 = [int]$rg['line']
     $ids = @($Boxes.Keys)
@@ -2527,9 +2786,45 @@ function Test-DrawnDiagram($rg, $Boxes, $Paths, $Labels, $LabInfo, $Ends) {
             for ($q = 0; $q -lt $Paths.Count; $q++) {
                 if ($q -eq [int]$li['pi']) { continue }
                 if ((Get-RectPathDist $r[0] $r[1] $r[2] $r[3] $Paths[$q]['pts'] ($dOwn + 2)) -lt $dOwn + 2) {
-                    Add-Warning ([int]$li['line']) "the arrow text '$($li['lt'])' sits as near the arrow '$(Show-Id $Paths[$q]['a'])' -> '$(Show-Id $Paths[$q]['b'])' as its own arrow, so it may be read as that arrow's text. Shorten it, or move the detail to the slide text."
+                    $rq_lt = [string]$li['lt']
+                    Add-Warning ([int]$li['line']) "the arrow text '$($li['lt'])' sits as near the arrow '$(Show-Id $Paths[$q]['a'])' -> '$(Show-Id $Paths[$q]['b'])' as its own arrow, so it may be read as that arrow's text. $(Get-LabelFix $rq_lt)"
                     break
                 }
+            }
+        }
+    }
+    # 5b. in a flow wrapped onto rows, no two forward arrows cross (a crossing there comes from
+    # the wrap and reads as a tangle; in other layouts some flows cannot avoid one)
+    $plan = $rg['plan']
+    if ($null -ne $plan -and -not $plan['ring'] -and [int]$plan['wrap'] -gt 1) {
+        $fw = New-List
+        foreach ($p in $Paths) {
+            $ka = [string]$p['a']; $kb = [string]$p['b']
+            if ($ka -eq $kb -or -not $plan['layer'].ContainsKey($ka) -or -not $plan['layer'].ContainsKey($kb)) { continue }
+            if ([int]$plan['layer'][$kb] -le [int]$plan['layer'][$ka]) { continue }
+            $sp2 = New-List; $pp = $p['pts']; for ($k = 0; $k -lt $pp.Count; $k += 3) { [void]$sp2.Add($pp[$k]) }; [void]$sp2.Add($pp[$pp.Count - 1])
+            [void]$fw.Add(@{ p = $p; s = $sp2 })
+        }
+        $crossed = $false
+        for ($i = 0; $i -lt $fw.Count -and -not $crossed; $i++) {
+            for ($j = $i + 1; $j -lt $fw.Count -and -not $crossed; $j++) {
+                $A = $fw[$i]['p']; $B = $fw[$j]['p']
+                if ($A['a'] -in @($B['a'], $B['b']) -or $A['b'] -in @($B['a'], $B['b'])) { continue }
+                if (Test-PolyCross $fw[$i]['s'] $fw[$j]['s']) {
+                    $crossed = $true
+                    Add-Warning ([int]$A['line']) "the arrows '$(Show-Id $A['a'])' -> '$(Show-Id $A['b'])' and '$(Show-Id $B['a'])' -> '$(Show-Id $B['b'])' cross, so the flow is hard to follow. Split the diagram, or use direction: TB."
+                }
+            }
+        }
+    }
+    # 6b. each arrow text sits on or right beside its own arrow
+    if ($null -ne $LabInfo) {
+        foreach ($li in $LabInfo) {
+            if ($li['warned']) { continue }
+            $r = $li['r']; $own = $Paths[[int]$li['pi']]
+            if ((Get-RectPathDist $r[0] $r[1] $r[2] $r[3] $own['pts']) -gt 12) {
+                $rq_lt = [string]$li['lt']
+                Add-Warning ([int]$li['line']) "the arrow text '$($li['lt'])' could not be put next to its arrow ('$(Show-Id $own['a'])' -> '$(Show-Id $own['b'])'). $(Get-LabelFix $rq_lt)"
             }
         }
     }
@@ -2557,6 +2852,29 @@ function Test-DrawnDiagram($rg, $Boxes, $Paths, $Labels, $LabInfo, $Ends) {
             if ($pi['b'] -eq $pj['b'] -and [Math]::Abs($ei[0] - $ej[0]) -lt 1 -and [Math]::Abs($ei[1] - $ej[1]) -lt 1) { continue }
             $mi = New-List; $cut = [int][Math]::Max(3, [Math]::Round($pi['pts'].Count / 8.0)); for ($k = $cut; $k -le $pi['pts'].Count - 1 - $cut; $k++) { [void]$mi.Add($pi['pts'][$k]) }
             if ($mi.Count -gt 0 -and (Get-PathShare $mi $pj['pts'] 5) -gt 0.6) { [void]$same.Add(@($pi, $pj)) }
+        }
+    }
+    # 5c. two arrows that run together for a stretch (not end to end) read as one line there
+    if ($same.Count -eq 0) {
+        $runWarned = $false
+        for ($i = 0; $i -lt $Paths.Count -and -not $runWarned; $i++) {
+            for ($j = $i + 1; $j -lt $Paths.Count -and -not $runWarned; $j++) {
+                $pi = $Paths[$i]; $pj = $Paths[$j]
+                $si = $pi['pts'][0]; $sj = $pj['pts'][0]; $ei = $pi['pts'][$pi['pts'].Count - 1]; $ej = $pj['pts'][$pj['pts'].Count - 1]
+                # (arrows that leave from one point or arrive at one point share a trunk on purpose)
+                if (([Math]::Abs($si[0] - $sj[0]) -lt 1.5 -and [Math]::Abs($si[1] - $sj[1]) -lt 1.5) -or ([Math]::Abs($ei[0] - $ej[0]) -lt 1.5 -and [Math]::Abs($ei[1] - $ej[1]) -lt 1.5)) { continue }
+                $run = 0.0; $best = 0.0; $prev = $null
+                foreach ($q in $pi['pts']) {
+                    $near = $false
+                    foreach ($r in $pj['pts']) { if ([Math]::Abs($q[0] - $r[0]) -lt 3 -and [Math]::Abs($q[1] - $r[1]) -lt 3) { $near = $true; break } }
+                    if ($near) { if ($null -ne $prev) { $run += [Math]::Sqrt(($q[0] - $prev[0]) * ($q[0] - $prev[0]) + ($q[1] - $prev[1]) * ($q[1] - $prev[1])) }; $prev = $q; if ($run -gt $best) { $best = $run } }
+                    else { $run = 0.0; $prev = $null }
+                }
+                if ($best -gt 24) {
+                    $runWarned = $true
+                    Add-Warning ([int]$pj['line']) "the arrows '$(Show-Id $pi['a'])' -> '$(Show-Id $pi['b'])' and '$(Show-Id $pj['a'])' -> '$(Show-Id $pj['b'])' run on top of each other for about $([int]$best)pt, so they are hard to tell apart there. Reorder the lines or split the diagram."
+                }
+            }
         }
     }
     if ($same.Count -gt 0) {

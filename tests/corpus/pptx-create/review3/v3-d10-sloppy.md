@@ -35,3 +35,4 @@
 <!-- expect-warn: has no title -->
 <!-- expect-warn: were joined into one -->
 <!-- expect-warn: unpaired -->
+<!-- expect-warn: the line starts with \# but has no space after it -->

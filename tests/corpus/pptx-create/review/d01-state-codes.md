@@ -26,4 +26,4 @@
 | 일시정지 | PAUSE | 출력 중지, 상태 유지 |
 | 고장 | FAULT | 오류 코드 기록 |
 | 종료 | OFF | 전원 차단 |
-
+<!-- expect-warn: the arrow text 'cmd_pause\(\)' covers -->

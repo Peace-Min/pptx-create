@@ -134,7 +134,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `taller than one slide` | 나눌 수 없는 덩어리가 넘친다 | 그 부분을 줄이거나 두 장으로 나눈다 |
 | `diagram box '...' still holds arrow text`, `holds a colon`, `holds a bracket` | 도식의 한 줄을 잘못 읽어 상자가 늘었다 | 그 줄을 `A -> B: 글자` 꼴로 고친다. 콜론 뒤에 한 칸 띄운다 |
 | `differ only in spaces or case`, `has no arrow` | 같은 상자를 다르게 쓰거나 이름에 오타가 있다 | 이름을 한 가지로 맞춘다 |
-| `runs over another box`, `covers a box`, `sits as near another arrow`, `drawn on top of each other`, `touches the start of`, `no free side`, `runs along the edge`, `reaches outside its place` | 도식이 붐빈다. 화살표 글자가 다른 화살표에 붙으면 엉뚱한 화살표의 글자로 읽히고, 화살촉이 다른 화살표의 출발점에 닿으면 양쪽 화살표처럼 보인다 | 화살표 글자를 줄이거나 도식을 두 개로 나누거나, 도식을 장 하나에 따로 둔다 |
+| `runs over another box`, `covers a box`, `sits as near another arrow`, `could not be put next to its arrow`, `too crowded there`, `cross, so the flow is hard to follow`, `drawn on top of each other`, `run on top of each other`, `touches the start of`, `no free side`, `runs along the edge`, `reaches outside its place` | 도식이 붐빈다. 화살표 글자가 다른 화살표에 붙으면 엉뚱한 화살표의 글자로 읽히고, 화살촉이 다른 화살표의 출발점에 닿으면 양쪽 화살표처럼 보인다 | 화살표 글자를 줄이거나 도식을 두 개로 나누거나, 도식을 장 하나에 따로 둔다 |
 | `subgraph frames are not drawn` | Mermaid `subgraph` 묶음 틀은 그리지 않는다. 안의 상자와 화살표는 그린다 | 묶음 이름이 중요하면 장 본문에 문장으로 쓴다 |
 | `does not start and end on its boxes`, `the diagram drew N boxes` | 도구가 그린 결과를 다시 검사해 찾은 도구 결함이다 | 사용자에게 알리고 덱 파일을 보고하게 한다 |
 | `sequence line was not understood`, `sends and receives nothing`, `was not declared with` | 시퀀스 줄의 문법 오류, 빠진 콜론, 참여자 이름 오타 | `A -> B: 글자` 꼴로 고치고 이름을 맞춘다 |
@@ -144,11 +144,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `does not fit its box` | 상자 이름이 가장 작은 글자로도 상자에 안 들어간다 | 이름을 줄이고 자세한 말은 `이름[설명]`의 둘째 줄로 옮기거나 도식을 나눈다 |
 | `cross end (--x)` | Mermaid `--x` 끝은 보통 화살촉으로 그린다 | 막힘이나 중단을 뜻하면 화살표 글자에 쓴다 |
 | `has no title`, `has no text`, `nothing under it`, `code block is empty` | 빈 제목, 내용 없는 장, 빈 코드 블록 | 제목이나 내용을 채운다. 제목만 있는 장이 맞으면 `#`으로 써서 구역 장으로 만든다 |
+| `starts with # but has no space after it` | `#제목`처럼 `#` 뒤에 띄어쓰기가 없어 제목이 아니라 글로 들어갔다 | `# 제목`처럼 한 칸 띄운다 |
+| `a numbered list starts right after the bullets of the last ### card` | 마지막 카드 목록 바로 뒤의 번호 목록이 카드 안에 들어갔다 | 장 전체의 목록이면 그 앞에 `<!-- /cards -->`를 넣는다 |
 | `only Mermaid flowchart, stateDiagram and sequenceDiagram` | 그릴 수 없는 Mermaid 종류다 | ` ```diagram `이나 표로 다시 쓴다 |
 
 **경고를 무시하고 끝내지 않는다.** 위 경고는 대부분 결과물이 깨졌다는 뜻이다. 고친 뒤 다시 실행해 `warnings=0`이나 그대로 둬도 되는 경고(`split into`, `picture not found`)만 남았을 때 끝낸다.
 
-사용자에게 **편집 범위**도 알린다. 제목과 본문은 PowerPoint 제목 틀과 본문 틀이라 개요 보기에 잡히고 Tab으로 글머리 수준이 바뀐다. 표는 PowerPoint 표라 행과 열을 추가할 수 있다. 도식의 상자를 옮기면 화살표가 따라온다.
+사용자에게 **편집 범위**도 알린다. 제목과 본문은 PowerPoint 제목 틀과 본문 틀이라 개요 보기에 잡히고 Tab으로 글머리 수준이 바뀐다. 표는 PowerPoint 표라 행과 열을 추가할 수 있다. 도식의 상자를 옮기면 **곧은 화살표는 따라온다.** 꺾인 화살표, 휘어 돌아가는 화살표, 시작과 끝 점에 이어진 화살표는 상자에 붙지 않은 선이라 상자를 옮긴 뒤 직접 맞춰야 한다.
 
 ## 실패했을 때
 

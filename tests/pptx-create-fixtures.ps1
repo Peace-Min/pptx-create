@@ -535,7 +535,10 @@ foreach ($nm in @('v3-f03-midword', 'v3-f09-font-mix')) {
     }
 }
 Assert ((Get-Corpus 'v3-f05-card-numbered').r.Text -match 'cards\(2\) \+ text\(2\)') 'I4: a numbered list after a blank line goes below the cards'
-Assert ((Get-Corpus 'v3-d02-flow-tb-decision').r.Text -match 'warnings=0') 'I5: a 12-step top-down flow with decisions builds without warnings the writer cannot fix'
+# (2.5.0: its one remaining warning is a long arrow text over its own arrowhead, which 2.4.0 hid
+# silently; shortening the text fixes it)
+$w5 = @(((Get-Corpus 'v3-d02-flow-tb-decision').r.Text -split "`n") | Where-Object { $_ -match '^WARN' })
+Assert (@($w5 | Where-Object { $_ -notmatch 'Shorten it' }).Count -eq 0) 'I5: a 12-step top-down flow with decisions builds without warnings the writer cannot fix'
 $r = (Get-Corpus 'v3-f07-empty-heading').r.Text
 Assert ($r -match 'slides=3' -and $r -match 'has no title') 'S2: an empty ## heading still starts a slide, and is reported'
 $c = Get-Corpus 'v3-f08-emphasis'
@@ -558,6 +561,34 @@ if (Test-Path -LiteralPath $c.o) { $p = Read-Pptx $c.o; $dm = 0; foreach ($n in 
 $bez = 0
 foreach ($v in $script:CorpusOut.Values) { if (Test-Path -LiteralPath $v.o) { $p = Read-Pptx $v.o; foreach ($n in $p.Xml.Keys) { $bez += $p.Xml[$n].SelectNodes('//a:quadBezTo | //a:cubicBezTo', $p.Ns[$n]).Count } } }
 Assert ($bez -eq 0) 'S8: curves are written as points inside their frame (no control point outside it)'
+
+Write-Host '[6k] fourth outside review (2.4.0) and the random stress test'
+$c = Get-Corpus 'v4-m01-mermaid-dotted-text'
+Assert ($c.r.Text -match 'warnings=0' -and $c.r.Text -notmatch 'diagram\(\d+ nodes, 0 links\)') 'N1: Mermaid link text written without spaces (A-.text.->B) is read as the arrow text'
+$f = Write-Deck 'k-mermaid-forms.md' ("## m`n" + '```mermaid' + "`nflowchart LR`n    A[one]:::warn -.again.-> B[/two/]`n    B --done--> C[\three\]`n    C ==ok==> D[four]`n" + '```' + "`n")
+$r = Invoke-Tool @('-Path', $f, '-OutFile', (Join-Path $work 'k-mermaid-forms.pptx'))
+Assert ($r.Text -match 'diagram\(4 nodes, 3 links\)' -and $r.Text -match 'warnings=0') 'N1: :::class, [/slanted/] boxes and --text--> / ==text==> links are read, not made into box names'
+if (Test-Path -LiteralPath (Join-Path $work 'k-mermaid-forms.pptx')) {
+    $p = Read-Pptx (Join-Path $work 'k-mermaid-forms.pptx'); $names = @()
+    foreach ($n in $p.Xml.Keys) { foreach ($tx in $p.Xml[$n].SelectNodes("//p:sp[starts-with(p:nvSpPr/p:cNvPr/@name,'Node')]//a:t", $p.Ns[$n])) { $names += $tx.InnerText } }
+    Assert ((($names | Sort-Object) -join ',') -eq 'four,one,three,two') 'N1: the box names lose the class and the slashes'
+}
+$c = Get-Corpus 'v4-m03-heading-nospace'
+Assert ($c.r.Text -match "line starts with # but has no space") 'N3: #Title with no space is reported instead of passing as text in silence'
+$c = Get-Corpus 'v4-m02-wrap-branch'
+Assert ($c.r.Text -match 'warnings=0') 'N2: a wrapped flow with a side branch does not cross itself'
+$f = Write-Deck 'k-cards-num.md' "# t`n`n## c`n### a`n- one`n- two`n### b`n- three`n1. first`n2. second`n"
+$r = Invoke-Tool @('-Path', $f, '-Check')
+Assert ($r.Text -match 'a numbered list starts right after the bullets of the last ### card' -and $r.Text -match 'warnings=1') 'N5: a numbered list run into the last card is reported once'
+$c = Get-Corpus 'v4-n09-lr-branchy'
+Assert ($c.r.Text -match 'warnings=0') 'N6: a straight arrow with text among three branches keeps its text on it'
+# the random stress test: fixed seeds, every drawing it makes is either clean or warned about
+$fz = Join-Path $repo 'tests\pptx-create-fuzz.ps1'
+$fo = Join-Path $work 'fuzz'
+$out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fz -Seed 7 -Count 24 -OutDir $fo 2>&1 | ForEach-Object { "$_" }
+$sum = @($out | Where-Object { $_ -match '^FUZZ ' }) -join ''
+if ($LASTEXITCODE -ne 0) { $out | Select-Object -Last 15 | ForEach-Object { Write-Host "    $_" } }
+Assert ($LASTEXITCODE -eq 0 -and $sum -match 'silent=0') "fuzz seed 7: no diagram is wrong without a warning ($sum)"
 
 Write-Host '[7] failures end with RESULT: FAIL and the right exit code'
 $r = Invoke-Tool @('-Path', (Join-Path $work 'nope.md'))

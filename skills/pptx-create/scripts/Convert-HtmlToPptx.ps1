@@ -474,7 +474,9 @@ function ConvertTo-XmlText([string]$s) {
 
 $installed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $fc = New-Object System.Drawing.Text.InstalledFontCollection
-foreach ($fam in $fc.Families) { [void]$installed.Add($fam.Name) }
+# (a Korean, Japanese or Chinese Windows reports a family by its local name, such as the
+# Korean name of Malgun Gothic; the English name is asked for too)
+foreach ($fam in $fc.Families) { [void]$installed.Add($fam.Name); try { [void]$installed.Add($fam.GetName(1033)) } catch { } }
 $fc.Dispose()
 if (-not $installed.Contains($DefaultFont)) { Add-Warning "DefaultFont '$DefaultFont' is not installed on this PC." }
 $fontCache = @{}

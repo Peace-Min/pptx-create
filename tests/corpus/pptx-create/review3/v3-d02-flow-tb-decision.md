@@ -19,3 +19,4 @@ flowchart TD
     K ==> L
     E --> L
 ```
+<!-- expect-warn: the arrow text '2.* covers -->

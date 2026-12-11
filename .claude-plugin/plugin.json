@@ -1,6 +1,6 @@
 {
   "name": "pptx-create",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Create an editable PowerPoint .pptx offline from anything: notes, brainstorming, a document or a Markdown file. The model writes a content-only Markdown deck; the bundled PowerShell tool does the layout and writes real PowerPoint structures (title and body placeholders, tables, cards, pictures, diagrams with glued connectors, speaker notes). No browser needed. A slide-style HTML draft can also be converted (needs Edge or Chrome). Windows PowerShell 5.1 only: no Python, Node, Office or internet.",
   "author": {
     "name": "Peace-Min",

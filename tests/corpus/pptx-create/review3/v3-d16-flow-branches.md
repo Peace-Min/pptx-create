@@ -24,3 +24,4 @@ flowchart TB
 direction: LR
 기획 -> 요구 -> 설계 -> 개발 -> 단위시험 -> 통합 -> 성능 -> 보안 -> 사용자시험 -> 이관 -> 안정화 -> 종료
 ```
+<!-- expect-warn: too crowded there for its arrow text -->
