@@ -27,4 +27,4 @@
 | 고장 | FAULT | 오류 코드 기록 |
 | 종료 | OFF | 전원 차단 |
 
-<!-- expect-warn: covers a box or another arrow text -->
+<!-- expect-warn: covers a box -->

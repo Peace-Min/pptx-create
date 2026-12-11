@@ -33,4 +33,4 @@ graph TD
     s7 --> s8[자원 해제]
 ```
 
-<!-- expect-warn: covers a box or another arrow text -->
+<!-- expect-warn: covers a box -->

@@ -26,4 +26,4 @@ direction: TB
 ```
 
 <!-- expect-warn: runs over another box or arrow -->
-<!-- expect-warn: covers a box or another arrow text -->
+<!-- expect-warn: covers a box -->

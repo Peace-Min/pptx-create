@@ -402,7 +402,9 @@ foreach ($deckFile in (Get-ChildItem -LiteralPath (Join-Path $repo 'tests\corpus
         $p = Read-Pptx $o
         # a deck that expects 'covers' warnings has labels that are known to overlap
         $noOverlap = @($allow | Where-Object { $_ -match 'covers' }).Count -gt 0 -or (Test-NoOverlap $p)
-        Assert ((Test-IdsUnique $p) -and (Test-InsideSlide $p) -and $noOverlap) "$($deckFile.Name): ids unique, everything inside the slide, nothing covers anything else"
+        # a deck that expects a diagram taller than the slide knows it runs past the edge
+    $inside = @($allow | Where-Object { $_ -match 'taller than one slide' }).Count -gt 0 -or (Test-InsideSlide $p)
+    Assert ((Test-IdsUnique $p) -and $inside -and $noOverlap) "$($deckFile.Name): ids unique, everything inside the slide, nothing covers anything else"
     }
 }
 
@@ -443,6 +445,37 @@ $entry = [IO.File]::ReadAllText((Join-Path $repo '.claude\skills\pptx-create\SKI
 $canon = [IO.File]::ReadAllText((Join-Path $repo 'skills\pptx-create\SKILL.md'), [Text.Encoding]::UTF8)
 $d1 = [regex]::Match($entry, '(?m)^description: .*$').Value; $d2 = [regex]::Match($canon, '(?m)^description: .*$').Value
 Assert ($d1 -and $d1 -eq $d2) 'M8: the folder entrypoint has the same description as the plugin skill'
+
+Write-Host '[6i] second outside review (2.2.0): each defect it found stays fixed'
+$r = Invoke-Tool @('-Path', (Write-Deck 'amp.md' "## A`n``````mermaid`ngraph LR`n  A[Start] --> B[Step 1] & C[Step 2]`n  B & C --> D[Join]`n``````"), '-OutFile', (Join-Path $work 'amp.pptx'))
+Assert ($r.Text -match 'diagram\(4 nodes, 4 links\)' -and $r.Text -match 'warnings=0') 'N1: Mermaid A --> B & C joins A to both, B & C --> D joins both to D'
+if ($r.Code -eq 0) { $p = Read-Pptx (Join-Path $work 'amp.pptx'); Assert (-not ((Get-Texts $p 1) -match '&')) 'N1: no box is named after the & line' }
+$r = Invoke-Tool @('-Path', (Write-Deck 'amp2.md' "## A`n``````diagram`nR&D -> Design & build`n``````"), '-Check')
+Assert ($r.Text -match 'diagram\(2 nodes, 1 links\)' -and $r.Text -match 'warnings=0') 'N1: in a plain diagram block, Design & build stays one name'
+foreach ($n in @('n02-lr-return', 'n17-curve-vs-text', 'n01-tb-return', 'n06-selfloop-crowded')) {
+    Assert ((Get-Corpus $n).r.Text -match 'warnings=0') "N2/N3: $n draws its return arrows with no text on another arrow and nothing outside the diagram"
+}
+$c = Get-Corpus 'n17-curve-vs-text'
+if (Test-Path -LiteralPath $c.o) {
+    $p = Read-Pptx $c.o; $high = 0
+    foreach ($n in $p.Xml.Keys) { foreach ($sp in $p.Xml[$n].SelectNodes("//p:sp[p:nvSpPr/p:cNvPr[starts-with(@name,'Curve ')]]", $p.Ns[$n])) { if ([long]$sp.SelectSingleNode('p:spPr/a:xfrm/a:off', $p.Ns[$n]).GetAttribute('y') -lt 1270000) { $high++ } } }
+    Assert ($high -eq 0) 'N3/S7: no curve or round-the-boxes line reaches up into the title'
+}
+Assert ((Get-Corpus 'n12-cards').r.Text -match 'cards\(2\) \+ text\(1\)') 'N4: a closing sentence after cards that hold only sentences goes below them'
+Assert ((Get-Corpus 'n12-cards').r.Text -match '(?m)cards\(3\)\r?$') 'S2: a closing note in every card is a format, kept inside each card'
+foreach ($n in @('n03-ring3', 'n04-ring5', 'n05-ring6', 'n18-ring-border')) {
+    Assert ((Get-Corpus $n).r.Text -match 'warnings=0') "N5/N6: $n keeps start and end dots clear of their text and arrows off the box edges"
+}
+Assert ((Get-Corpus 'n10-good-input').r.Text -match 'warnings=0') 'N7: yes/no arrow text in a long left-to-right flow has room between the boxes'
+$r = Invoke-Tool @('-Path', (Write-Deck 'pipe.md' "## A`nchoose a | b`n---`n## B`n- x`n"), '-Check')
+Assert ($r.Text -match 'slides=2' -and $r.Text -match 'tables=0') 'S1: a sentence with | followed by --- is a slide break, not a table'
+Assert ((Get-Corpus 'n15-mermaid-real').r.Text -match 'subgraph frames are not drawn') 'S3: a Mermaid subgraph is reported, not dropped silently'
+$leak = 0; foreach ($v in $script:CorpusOut.Values) { if ($v.r.Text -match '\[\*\](start|end)') { $leak++ } }
+Assert ($leak -eq 0) 'S4: warnings name a start or end dot as [*], never by its inside name'
+$same = @(($(Get-Corpus 'n19-big-rings').r.Text -split "`n") | Where-Object { $_ -match 'slide 4: .*drawn on top of each other' })
+Assert ($same.Count -eq 1 -and $same[0] -match 'pairs in this diagram') 'S5: arrows on top of each other are reported once per diagram, with the count'
+Assert ((Get-Corpus 'n11-silent-bad').r.Text -match 'warnings=1') 'four arrows between the same two boxes are all drawn apart'
+Assert ((Get-Corpus 'd01-state-codes').r.Text -notmatch 'drawn on top of each other') 'two arrows round the boxes take separate lanes'
 
 Write-Host '[6g] documentation: every Markdown example in the skill builds without a warning'
 # the examples name a picture chart.png; give them one
