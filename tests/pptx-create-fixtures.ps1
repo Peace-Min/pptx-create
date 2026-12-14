@@ -665,14 +665,14 @@ function Test-TplDeck([string]$File, [double]$MinTop) {
 }
 $t1 = New-Tpl 't1.zip' @('-Aspect', '4:3', '-KoreanNames', '-BodyIdx', '13', '-Logo')
 $o = Join-Path $work 'tpl1.pptx'
-$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t1)
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t1, '-Accent', 'C00000')
 Assert ($r.Code -eq 0 -and $r.Text -match 'template: t1 ') '4:3 zip template: exit 0 and the template is named in the result'
 $d = Test-TplDeck $o 100
 Assert ($d.W -eq 9144000 -and $d.H -eq 6858000) 'the slide size is the template size (4:3)'
 Assert ($d.slides -eq 8 -and $d.texts -notmatch 'TEMPLATE EXAMPLE') 'the example slides of the template are not in the deck'
 Assert ($d.logo -and $d.theme) "the template's master (logo) and theme are used"
 Assert $d.ok "placeholders match the template layouts (idx 13) and nothing leaves the slide or the content area:$($d.msg)"
-Assert ($r.Text -match 'accent is ignored with a template') 'an accent in the deck is reported as ignored'
+Assert ($r.Text -match 'accent is ignored with a template') 'an accent asked for with -Accent is reported as ignored'
 $f = Write-Deck 'tpl-cols.md' "<!-- layout: two-column -->`n## two columns`n`n- left one`n- left two`n`n| a | b |`n|---|---|`n| 1 | 2 |`n"
 $o = Join-Path $work 'tpl-cols.pptx'
 $r = Invoke-Tool @('-Path', $f, '-OutFile', $o, '-Template', $t1)
@@ -734,6 +734,113 @@ $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', $fake)
 Assert ($r.Code -eq 6 -and $r.Text -match 'could not be read as a presentation') 'a template file that is not a presentation (DRM) -> 6'
 $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', (Join-Path $work 'nope\x.zip'))
 Assert ($r.Code -eq 6 -and $r.Text -match 'Template file not found' -and -not (Test-Path $o2)) 'a missing template path -> 6'
+
+Write-Host '[7c] templates made outside this tool (2.6.0 review cases)'
+# Templates built with python-pptx, LibreOffice and by hand, kept in tests/corpus/pptx-create/templates.
+# They have the shapes the tool's own derived templates never have: layouts all 'cust', the company
+# design on a second master, footers, 150% line spacing, a slide link on a layout, idx 4294967295.
+$tc = Join-Path $repo 'tests\corpus\pptx-create\templates'
+$rmin = Join-Path $tc 'r-min.md'; $rlong = Join-Path $tc 'r-long.md'
+function Invoke-Tpl([string]$Tpl, [string]$Deck = $rmin) {
+    $o = Join-Path $work ("c-" + [IO.Path]::GetFileNameWithoutExtension($Tpl) + '-' + [IO.Path]::GetFileNameWithoutExtension($Deck) + '.pptx')
+    if (Test-Path -LiteralPath $o) { Remove-Item -LiteralPath $o }
+    $r = Invoke-Tool @('-Path', $Deck, '-OutFile', $o, '-Template', (Join-Path $tc $Tpl))
+    $r.Out = $o
+    return $r
+}
+function Get-SlideXml([string]$File, [int]$N) {
+    $p = [System.IO.Packaging.Package]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    try { return (Read-Xml ($p.GetPart((New-Object Uri("/ppt/slides/slide$N.xml", [UriKind]::Relative))))).OuterXml } finally { $p.Close() }
+}
+function Get-PartText([string]$File, [string]$Uri) {
+    $p = [System.IO.Packaging.Package]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    try { return (Read-Xml ($p.GetPart((New-Object Uri($Uri, [UriKind]::Relative))))).OuterXml } finally { $p.Close() }
+}
+
+# C1: layouts all 'cust' (PowerPoint "Insert Layout"): content goes on the body layout, not the cover
+$r = Invoke-Tpl 'T22-pp-custom-layouts.pptx'
+$d = Test-TplDeck $r.Out 0
+Assert ($r.Code -eq 0 -and $d.slides -eq 4) "cust-only template: the 4-slide deck stays 4 slides (2.6.0 made 8)"
+Assert ($d.layouts[0] -match 'slideLayout1\.xml$' -and $d.layouts[1] -match 'slideLayout2\.xml$') "cust-only template: the cover is on the cover layout and the content on the body layout ($($d.layouts -join ', '))"
+Assert ($d.ok -and $r.Text -notmatch 'content area is only') "cust-only template: placeholders match and no small-area warning:$($d.msg)"
+$r = Invoke-Tpl 'T22-pp-custom-layouts.pptx' $sample
+Assert ($r.Code -eq 0 -and (Test-TplDeck $r.Out 0).slides -eq 8) 'cust-only template: the sample deck stays 8 slides (2.6.0 made 28)'
+$r = Invoke-Tpl 'T03-all-cust.pptx'
+$d = Test-TplDeck $r.Out 0
+Assert ($r.Code -eq 0 -and $d.slides -eq 4 -and $d.ok -and $d.layouts[1] -ne $d.layouts[0]) "an 11-layout cust template: content is not on the cover layout:$($d.msg)"
+$r = Invoke-Tpl 'T23-body-plus-source.pptx'
+$sx = Get-SlideXml $r.Out 2
+Assert ($r.Code -eq 0 -and (Test-TplDeck $r.Out 0).layouts[1] -match 'slideLayout2\.xml$' -and $sx -match 'idx="13"') 'a body layout with an extra source box is still the content layout, and the text goes into the large body'
+$r = Invoke-Tpl 'T24-big-idx.pptx'
+Assert ($r.Code -eq 0 -and (Test-TplDeck $r.Out 0).ok) 'a placeholder idx of 4294967295 (PowerPoint writes it) is read'
+
+# I2: the company design on the second master is the one the example slides use
+$r = Invoke-Tpl 'T05b-design-on-2nd-master.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match '= Dark Title and Content' -and $r.Text -notmatch '= Title and Content') 'the master the template slides use (the second one) is used'
+
+# I1: no accent in the deck, no accent warning
+$r = Invoke-Tpl 'T01-pyd-default.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match 'warnings=0' -and $r.Text -notmatch 'accent is ignored') 'a template run without an accent gives no accent warning'
+
+# I3: the template body line spacing (150%) is measured, so the long list is split, not squeezed
+$r = Invoke-Tpl 'T17-linespacing150.pptx' $rlong
+Assert ($r.Code -eq 0 -and (Test-TplDeck $r.Out 0).slides -ge 3 -and $r.Text -match 'split into') 'a 150% line spacing template: the 14-item list is split over slides'
+$r = Invoke-Tpl 'T01-pyd-default.pptx' $rlong
+Assert ($r.Code -eq 0) 'the same list on a single-spaced template runs'
+
+# I4: footer text (a classification), date and slide number are on every slide
+$r = Invoke-Tpl 'T08-footers.pptx'
+$ok = $true
+foreach ($n in 1..4) { $sx = Get-SlideXml $r.Out $n; if ($sx -notmatch 'type="ftr"' -or $sx -notmatch 'COMPANY CONFIDENTIAL FOOTER' -or $sx -notmatch 'type="slidenum"' -or $sx -notmatch 'type="dt"') { $ok = $false } }
+Assert ($r.Code -eq 0 -and $ok) 'the template footer text, date and slide number are on every slide'
+$r = Invoke-Tpl 'T01-pyd-default.pptx'
+Assert ((Get-SlideXml $r.Out 2) -notmatch 'type="ftr"') 'a template without footers switched on gets none'
+
+# I5: a dark template with a sequence chart warns
+$r = Invoke-Tpl 'T06-dark-bgpic.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match 'the template has a dark background') 'a dark template with a sequence chart warns about contrast'
+$f = Write-Deck 'c-dark-text.md' "# t`n`n## a`n- one`n- two`n"
+$r = Invoke-Tool @('-Path', $f, '-OutFile', (Join-Path $work 'c-dark-text.pptx'), '-Template', (Join-Path $tc 'T06-dark-bgpic.pptx'))
+Assert ($r.Code -eq 0 -and $r.Text -notmatch 'dark background') 'a dark template with text only does not warn'
+
+# I6: a link from a layout to a template slide does not dangle
+$r = Invoke-Tpl 'T16-layout-slide-link.pptx'
+$lx = Get-PartText $r.Out '/ppt/slideLayouts/slideLayout2.xml'
+Assert ($r.Code -eq 0 -and $lx -notmatch 'hlinksldjump' -and $lx -match 'HOME') 'the jump-to-slide link is removed and the button shape stays'
+
+# M1: a theme font named in Korean is found when installed
+$r = Invoke-Tpl 'T14c-font-korean-name.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -notmatch "not installed on this PC") 'a theme font written in Korean is found on this PC'
+
+# M3: Strict Open XML gets its own message
+$r = Invoke-Tpl 'T21-strict.pptx'
+Assert ($r.Code -eq 6 -and $r.Text -match 'Strict Open XML' -and -not (Test-Path -LiteralPath $r.Out)) 'a Strict Open XML template exits 6 with a message saying so'
+
+# M4: an Office lock file (~$...) in the zip is ignored
+$r = Invoke-Tpl 'Z4-lockfile.zip'
+Assert ($r.Code -eq 0) 'a zip with an Office lock file beside the template is read'
+
+# M5: a LibreOffice template runs and warns that its body area is small
+$r = Invoke-Tpl 'T02-libreoffice.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match "content area is only .*% of the slide" -and (Test-TplDeck $r.Out 0).ok) 'a LibreOffice template: exit 0 and a warning about its small body area'
+
+# I8, I7, M6: empty name, dotted names, decks saved in the template folder
+$r = Invoke-Tool @('-Path', $rmin, '-OutFile', (Join-Path $work 'c-empty.pptx'), '-Template', '""')
+Assert ($r.Code -eq 6 -and $r.Text -match 'No template name was given' -and -not (Test-Path -LiteralPath (Join-Path $work 'c-empty.pptx'))) 'an empty -Template exits 6 instead of building the default look'
+$cdir = Join-Path $work 'c-folder'
+New-Item -ItemType Directory -Force $cdir | Out-Null
+Copy-Item (Join-Path $tc 'T01-pyd-default.pptx') (Join-Path $cdir 'Corp 2026.pptx')
+Copy-Item (Join-Path $tc 'T08-footers.pptx') (Join-Path $cdir 'Corp 2026.1.pptx')
+Copy-Item (Join-Path $work 'c-T01-pyd-default-r-min.pptx') (Join-Path $cdir 'Corp 2026 result.pptx')
+$oldEnv = $env:PPTX_TEMPLATES
+$env:PPTX_TEMPLATES = $cdir
+try {
+    $r = Invoke-Tool @('-Path', $rmin, '-OutFile', (Join-Path $work 'c-dot.pptx'), '-Template', 'Corp 2026.1')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'template: Corp 2026\.1 ') "'Corp 2026.1' picks Corp 2026.1, not Corp 2026"
+    $r = Invoke-Tool @('-ListTemplates')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'templates=2' -and $r.Text -cnotmatch 'Corp 2026 result') 'a deck this tool made, saved in the template folder, is not listed as a template'
+    Assert ($r.Text -match "content='Title and Content'" -and $r.Text -match 'footers=') '-ListTemplates shows the layouts the tool will use and the footers'
+} finally { $env:PPTX_TEMPLATES = $oldEnv }
 
 Write-Host '[8] housekeeping'
 $bytes = [IO.File]::ReadAllBytes($script)

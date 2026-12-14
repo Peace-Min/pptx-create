@@ -57,6 +57,8 @@ try {
         'Blank' = -join ([char[]](0xBE48, 0x20, 0xD654, 0xBA74))
     }
     $pkg = [System.IO.Packaging.Package]::Open($base, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite)
+    # a template is not a deck this tool made
+    $pkg.PackageProperties.Identifier = $null
     try {
         function Read-Part($u) { $p = $pkg.GetPart((New-Object Uri($u, [UriKind]::Relative))); $s = $p.GetStream(); try { return (New-Object IO.StreamReader($s)).ReadToEnd() } finally { $s.Dispose() } }
         function Write-Part($u, [string]$x) {
@@ -89,6 +91,9 @@ try {
                 "<p:spPr><a:xfrm><a:off x=`"$($w - 50 * 12700)`" y=`"$(10 * 12700)`"/><a:ext cx=`"$(30 * 12700)`" cy=`"$(30 * 12700)`"/></a:xfrm><a:prstGeom prst=`"rect`"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
             $m = $m.Replace('</p:spTree>', $pic + '</p:spTree>')
         }
+        # a real template names its fonts through the theme (+mn-lt), so -Font below is what counts
+        $m = [regex]::Replace($m, '<a:latin typeface="[^"+]*"', '<a:latin typeface="+mn-lt"')
+        $m = [regex]::Replace($m, '<a:ea typeface="[^"+]*"', '<a:ea typeface="+mn-ea"')
         Write-Part '/ppt/slideMasters/slideMaster1.xml' $m
 
         $th = Read-Part '/ppt/theme/theme1.xml'

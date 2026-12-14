@@ -128,6 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 - 양식을 쓸 때는 `-Accent`, `-Font`를 붙이지 않는다. 양식의 색과 글꼴이 쓰인다.
 - **`RESULT: FAIL code=6`이 나오면 멈춘다.** `-Template` 없이 다시 실행하지 않는다. `ERROR:` 문장(후보 목록 포함)을 그대로 보여 주고 어느 양식을 쓸지 사용자에게 묻는다.
 - 성공하면 `template:` 줄에 나온 양식 이름도 함께 알린다.
+- 양식 때문에 나는 경고(`the template's content area is only`, `the template has a dark background`, `the template font`)는 덱 파일을 고쳐서 없어지지 않는다. 다시 실행하지 말고 사용자에게 그대로 알린다.
 
 ## 결과 확인과 안내
 
@@ -164,7 +165,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `a numbered list starts right after the bullets of the last ### card` | 마지막 카드 목록 바로 뒤의 번호 목록이 카드 안에 들어갔다 | 장 전체의 목록이면 그 앞에 `<!-- /cards -->`를 넣는다 |
 | `only Mermaid flowchart, stateDiagram and sequenceDiagram` | 그릴 수 없는 Mermaid 종류다 | ` ```diagram `이나 표로 다시 쓴다 |
 
-**경고를 무시하고 끝내지 않는다.** 위 경고는 대부분 결과물이 깨졌다는 뜻이다. 고친 뒤 다시 실행해 `warnings=0`이나 그대로 둬도 되는 경고(`split into`, `picture not found`)만 남았을 때 끝낸다.
+**경고를 무시하고 끝내지 않는다.** 위 경고는 대부분 결과물이 깨졌다는 뜻이다. 고친 뒤 다시 실행해 `warnings=0`이나 그대로 둬도 되는 경고(`split into`, `picture not found`, 위 절의 양식 경고)만 남았을 때 끝낸다.
 
 사용자에게 **편집 범위**도 알린다. 제목과 본문은 PowerPoint 제목 틀과 본문 틀이라 개요 보기에 잡히고 Tab으로 글머리 수준이 바뀐다. 표는 PowerPoint 표라 행과 열을 추가할 수 있다. 도식의 상자를 옮기면 **곧은 화살표는 따라온다.** 꺾인 화살표, 휘어 돌아가는 화살표, 시작과 끝 점에 이어진 화살표는 상자에 붙지 않은 선이라 상자를 옮긴 뒤 직접 맞춰야 한다.
 

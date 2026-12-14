@@ -70,6 +70,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\
 powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-Pptx.ps1" -ListTemplates
 ```
 
+   목록의 `cover=`, `content=`, `section=`, `titleOnly=`가 도구가 쓸 레이아웃이다. `content=`가 본문 레이아웃(예: "제목+본문")이 아니라 표지 같은 레이아웃이면 결과가 이상하게 나온다. 그 줄을 그대로 개발 쪽에 알려 준다.
+
 4. 요청할 때 양식을 말한다. `/pptx-create 보고서양식으로 이 내용 장표 만들어줘` 또는 경로(`C:\templates\보고서양식.zip`)를 써도 된다.
 
 양식을 못 찾거나 여럿이 맞으면 도구가 종료 코드 6으로 멈추고 후보를 보여 준다. 모델은 기본 모양으로 다시 만들지 않고 어느 양식을 쓸지 묻는다.
