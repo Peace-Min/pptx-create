@@ -615,9 +615,158 @@ $fs = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, 
 try { $r = Invoke-Tool @('-Path', $sample, '-OutFile', $locked) } finally { $fs.Dispose() }
 Assert ($r.Code -eq 5 -and $r.Text -match 'RESULT: FAIL code=5') 'a locked output file -> 5'
 
+Write-Host '[7b] templates: a company template kept as a zip, read in memory'
+$mkTpl = Join-Path $repo 'tests\New-TestTemplate.ps1'
+function New-Tpl([string]$Name, [string[]]$More) {
+    $o = Join-Path $work $Name
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mkTpl, '-Out', $o) + $More
+    & powershell.exe @a | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "test template $Name could not be built" }
+    return $o
+}
+# every slide placeholder must exist in its layout, every object must sit on the slide, and
+# every object placed by the tool must start at or below MinTop (the template's content top)
+function Test-TplDeck([string]$File, [double]$MinTop) {
+    $pkg = [System.IO.Packaging.Package]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    try {
+        $px = Read-Xml ($pkg.GetPart((New-Object Uri('/ppt/presentation.xml', [UriKind]::Relative))))
+        $sz = $px.DocumentElement.SelectSingleNode('*[local-name()="sldSz"]')
+        $W = [long]$sz.GetAttribute('cx'); $H = [long]$sz.GetAttribute('cy')
+        $res = @{ ok = $true; msg = ''; slides = 0; texts = ''; layouts = @() }
+        foreach ($part in $pkg.GetParts()) {
+            if ($part.Uri.OriginalString -notmatch '^/ppt/slides/slide\d+\.xml$') { continue }
+            $res.slides++
+            $sx = Read-Xml $part
+            $res.texts += ' ' + $sx.InnerText
+            $rel = @($part.GetRelationships() | Where-Object { $_.RelationshipType -like '*/slideLayout' })[0]
+            $lu = [System.IO.Packaging.PackUriHelper]::ResolvePartUri($part.Uri, $rel.TargetUri)
+            $lx = Read-Xml ($pkg.GetPart($lu))
+            $res.layouts += $lu.OriginalString
+            $have = @{}
+            foreach ($ph in $lx.SelectNodes('//*[local-name()="ph"]')) { $have[$(if ($ph.HasAttribute('idx')) { $ph.GetAttribute('idx') } else { '0' })] = 1 }
+            foreach ($ph in $sx.SelectNodes('//*[local-name()="ph"]')) {
+                $i = $(if ($ph.HasAttribute('idx')) { $ph.GetAttribute('idx') } else { '0' })
+                if (-not $have.ContainsKey($i)) { $res.ok = $false; $res.msg += " $($part.Uri.OriginalString): placeholder idx $i is not in $($lu.OriginalString)" }
+            }
+            foreach ($x in $sx.SelectNodes('//*[local-name()="xfrm"]')) {
+                $off = $x.SelectSingleNode('*[local-name()="off"]'); $ext = $x.SelectSingleNode('*[local-name()="ext"]')
+                if ($null -eq $off -or $null -eq $ext -or [long]$ext.GetAttribute('cx') -eq 0) { continue }
+                $l = [long]$off.GetAttribute('x'); $t = [long]$off.GetAttribute('y')
+                $r = $l + [long]$ext.GetAttribute('cx'); $b = $t + [long]$ext.GetAttribute('cy')
+                if ($l -lt 0 -or $r -gt $W + 200 -or $b -gt $H + 200) { $res.ok = $false; $res.msg += " $($part.Uri.OriginalString): outside the slide ($l,$t)-($r,$b)" }
+                if ($t -lt [long](($MinTop - 1) * 12700)) { $res.ok = $false; $res.msg += " $($part.Uri.OriginalString): above the content area at y=$([Math]::Round($t / 12700))pt" }
+            }
+        }
+        $res.W = $W; $res.H = $H
+        $res.logo = ((Read-Xml ($pkg.GetPart((New-Object Uri('/ppt/slideMasters/slideMaster1.xml', [UriKind]::Relative))))).OuterXml -match 'Company Logo')
+        $res.theme = ((Read-Xml ($pkg.GetPart((New-Object Uri('/ppt/theme/theme1.xml', [UriKind]::Relative))))).OuterXml -match 'Test Company')
+        return $res
+    } finally { $pkg.Close() }
+}
+$t1 = New-Tpl 't1.zip' @('-Aspect', '4:3', '-KoreanNames', '-BodyIdx', '13', '-Logo')
+$o = Join-Path $work 'tpl1.pptx'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t1)
+Assert ($r.Code -eq 0 -and $r.Text -match 'template: t1 ') '4:3 zip template: exit 0 and the template is named in the result'
+$d = Test-TplDeck $o 100
+Assert ($d.W -eq 9144000 -and $d.H -eq 6858000) 'the slide size is the template size (4:3)'
+Assert ($d.slides -eq 8 -and $d.texts -notmatch 'TEMPLATE EXAMPLE') 'the example slides of the template are not in the deck'
+Assert ($d.logo -and $d.theme) "the template's master (logo) and theme are used"
+Assert $d.ok "placeholders match the template layouts (idx 13) and nothing leaves the slide or the content area:$($d.msg)"
+Assert ($r.Text -match 'accent is ignored with a template') 'an accent in the deck is reported as ignored'
+$f = Write-Deck 'tpl-cols.md' "<!-- layout: two-column -->`n## two columns`n`n- left one`n- left two`n`n| a | b |`n|---|---|`n| 1 | 2 |`n"
+$o = Join-Path $work 'tpl-cols.pptx'
+$r = Invoke-Tool @('-Path', $f, '-OutFile', $o, '-Template', $t1)
+$d = Test-TplDeck $o 100
+$p = [System.IO.Packaging.Package]::Open($o, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+try { $sx = (Read-Xml ($p.GetPart((New-Object Uri('/ppt/slides/slide1.xml', [UriKind]::Relative))))).OuterXml } finally { $p.Close() }
+Assert ($r.Code -eq 0 -and $d.ok -and $sx -match '<p:ph idx="13"' -and $sx -match '<a:tbl>' -and $d.layouts[0] -match 'slideLayout3') "two columns on a template: the list is the template's body placeholder (idx 13) beside a real table:$($d.msg)"
+
+$t2 = New-Tpl 't2.pptx' @('-ContentTop', '150', '-Font', 'No Such Font Test')
+$o = Join-Path $work 'tpl2.pptx'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t2)
+$d = Test-TplDeck $o 150
+Assert ($r.Code -eq 0 -and $d.ok) "a .pptx template with a tall header: content starts at its body top (150pt):$($d.msg)"
+Assert ($r.Text -match "the template font 'No Such Font Test' is not installed") 'a template font missing on this PC is reported'
+$r = Invoke-Tool @('-Path', $sample, '-Check', '-Template', $t2)
+Assert ($r.Code -eq 0 -and $r.Text -match 'template: t2 ' -and $r.Text -match 'RESULT: OK check-only') '-Check with a template names the template'
+
+$tdir = Join-Path $work 'tpls'; New-Item -ItemType Directory -Path $tdir | Out-Null
+Copy-Item $t1 (Join-Path $tdir 'Company Report.zip'); Copy-Item $t1 (Join-Path $tdir 'Company Report EN.zip'); Copy-Item $t1 (Join-Path $tdir 'Sales_Deck.zip')
+$oldEnv = $env:PPTX_TEMPLATES
+$env:PPTX_TEMPLATES = $tdir
+try {
+    $o = Join-Path $work 'byname.pptx'
+    $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', 'sales deck')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'template: Sales_Deck ') 'a name is looked up in the template folder (spaces, _ and case ignored)'
+    $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', 'company report')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'template: Company Report \(') 'an exact name wins over a longer one'
+    $o2 = Join-Path $work 'none.pptx'
+    $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', 'company')
+    Assert ($r.Code -eq 6 -and $r.Text -match 'matches more than one template' -and $r.Text -match 'Company Report EN\.zip' -and -not (Test-Path $o2)) 'several matches -> 6 with the candidates, and no file'
+    $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', 'budget')
+    Assert ($r.Code -eq 6 -and $r.Text -match "Template 'budget' not found" -and $r.Text -match 'Sales_Deck\.zip' -and -not (Test-Path $o2)) 'no match -> 6 with the list, and no file (never the default look)'
+    $r = Invoke-Tool @('-ListTemplates')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'RESULT: OK templates=3' -and $r.Text -match 'size=720x540pt') '-ListTemplates lists the folder with sizes'
+    $env:PPTX_TEMPLATES = (Join-Path $work 'no-such-dir')
+    $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', 'sales')
+    Assert ($r.Code -eq 6 -and $r.Text -match 'holds no \.zip' -and -not (Test-Path $o2)) 'an empty template folder -> 6'
+} finally { $env:PPTX_TEMPLATES = $oldEnv }
+
+$o2 = Join-Path $work 'none.pptx'
+$t3 = New-Tpl 't3.zip' @('-NoContent')
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', $t3)
+Assert ($r.Code -eq 6 -and $r.Text -match 'no layout with both a title and a content placeholder' -and -not (Test-Path $o2)) 'a template that cannot hold content -> 6'
+Add-Type -AssemblyName System.IO.Compression
+function New-Zip([string]$Name, [string[]]$Entries) {
+    $z = Join-Path $work $Name
+    $fs = [IO.File]::Open($z, [IO.FileMode]::CreateNew)
+    try { $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+        try { foreach ($e in $Entries) { $es = $za.CreateEntry($e).Open(); try { $b = [IO.File]::ReadAllBytes($t2); $es.Write($b, 0, $b.Length) } finally { $es.Dispose() } } } finally { $za.Dispose() }
+    } finally { $fs.Dispose() }
+    return $z
+}
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', (New-Zip 'two.zip' @('a.pptx', 'b.potx')))
+Assert ($r.Code -eq 6 -and $r.Text -match 'more than one presentation') 'a zip with two templates -> 6'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', (New-Zip 'none.zip' @('readme.txt')))
+Assert ($r.Code -eq 6 -and $r.Text -match 'holds no \.pptx or \.potx') 'a zip without a template -> 6'
+$fake = Write-Deck 'locked.pptx' 'this is not a zip (as a DRM-protected file would be)'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', $fake)
+Assert ($r.Code -eq 6 -and $r.Text -match 'could not be read as a presentation') 'a template file that is not a presentation (DRM) -> 6'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o2, '-Template', (Join-Path $work 'nope\x.zip'))
+Assert ($r.Code -eq 6 -and $r.Text -match 'Template file not found' -and -not (Test-Path $o2)) 'a missing template path -> 6'
+
 Write-Host '[8] housekeeping'
 $bytes = [IO.File]::ReadAllBytes($script)
 Assert (@($bytes | Where-Object { $_ -gt 127 }).Count -eq 0) 'New-Pptx.ps1 is ASCII only'
+# the warning tables in the skill docs must quote what the tool really prints
+$src = [IO.File]::ReadAllText($script)
+$miss = New-Object System.Collections.ArrayList
+$bt = [string][char]96
+foreach ($doc in @('skills\pptx-create\SKILL.md', 'skills\pptx-create\references\template.md', 'skills\pptx-create\references\deck-markdown.md')) {
+    $on = $false
+    foreach ($l in [IO.File]::ReadAllLines((Join-Path $repo $doc), [Text.Encoding]::UTF8)) {
+        if ($l -match '^\|\s*\uACBD\uACE0\s*\|') { $on = $true; continue }
+        if ($on -and -not $l.StartsWith('|')) { $on = $false }
+        if (-not $on -or $l.StartsWith('|---')) { continue }
+        $cell = ($l -split '(?<!\\)\|')[1]
+        foreach ($m in [regex]::Matches($cell, ($bt + $bt + '\s*(.+?)\s*' + $bt + $bt + '|' + $bt + '([^' + $bt + ']+)' + $bt))) {
+            $q = $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value })
+            foreach ($fr in ($q -split ("\bN\b|'\.\.\.'|\.\.\.|\*+|\\|" + $bt))) {
+                $fr = $fr.Trim()
+                if ($fr.Length -ge 4 -and -not $src.Contains($fr)) { [void]$miss.Add("$doc : $fr") }
+            }
+        }
+    }
+}
+Assert ($miss.Count -eq 0) "every phrase in the docs' warning tables is printed by the tool$(if ($miss.Count) { ': ' + ($miss -join '; ') })"
+$pj = Get-Content -Raw -LiteralPath (Join-Path $repo '.claude-plugin\plugin.json') | ConvertFrom-Json
+$mj = Get-Content -Raw -LiteralPath (Join-Path $repo '.claude-plugin\marketplace.json') | ConvertFrom-Json
+$mv = @($mj.plugins | Where-Object { $_.name -eq 'pptx-create' })[0].version
+Assert ($pj.version -eq $mv) "plugin.json and marketplace.json give the same version ($($pj.version) / $mv)"
+$d1 = ([IO.File]::ReadAllText((Join-Path $repo 'skills\pptx-create\SKILL.md'), [Text.Encoding]::UTF8) -split "`n" | Where-Object { $_ -match '^description:' })
+$d2 = ([IO.File]::ReadAllText((Join-Path $repo '.claude\skills\pptx-create\SKILL.md'), [Text.Encoding]::UTF8) -split "`n" | Where-Object { $_ -match '^description:' })
+Assert ($d1 -eq $d2 -and [Text.Encoding]::UTF8.GetByteCount($d1) -le 1024 + 13) 'the entry-point skill has the same description as the skill, within 1024 bytes'
+Assert (@([IO.File]::ReadAllBytes((Join-Path $repo 'tests\New-TestTemplate.ps1')) | Where-Object { $_ -gt 127 }).Count -eq 0) 'New-TestTemplate.ps1 is ASCII only'
 Assert (@(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -File -Filter 'pptx-create-*.pptx').Count -eq 0) 'no temporary .pptx is left in %TEMP%'
 
 if (-not $KeepOutput) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } else { Write-Host "output kept: $work" }

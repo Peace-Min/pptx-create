@@ -1,6 +1,6 @@
 ---
 name: pptx-create
-description: PowerPoint(.pptx) 파일을 만든다. 메모, 브레인스토밍 내용, 대화 내용, 문서, 이미 있는 .md 파일 어느 것이든 받아 편집 가능한 PPTX로 만든다. 내용만 적은 Markdown 덱 파일을 쓰면 도구가 배치를 정해 제목 틀, 글머리 목록, 표, 카드, 그림, 도식(상자와 화살표, 상태 전이도, 시퀀스), 발표자 노트가 든 PPTX를 만든다. 결과물은 그림이 아니라 PowerPoint에서 고칠 수 있는 개체다. 사용자가 "pptx 만들어줘", "ppt 만들어줘", "ppt로 뽑아줘", "이 내용으로 장표 만들어줘", "발표자료 만들어줘", "브레인스토밍한 걸 ppt로", "정리해서 슬라이드로", "이 md를 ppt로", "이 html을 ppt로" 같은 요청을 하면 반드시 이 스킬을 사용한다. python-pptx 같은 라이브러리가 없는 폐쇄망과 오프라인 환경에서도 만든다. Windows PowerShell 5.1만 있으면 되고 설치할 것이 없으며 브라우저도 필요 없다.
+description: PowerPoint(.pptx) 파일을 새로 만든다. 메모, 브레인스토밍, 대화 내용, 문서, .md 파일을 받아 PowerPoint에서 고칠 수 있는 장표(제목 틀, 목록, 표, 카드, 그림, 도식, 발표자 노트)로 만든다. 회사 양식(템플릿 .zip, .potx, .pptx)으로 만들라는 요청도 이 스킬로 처리한다. "pptx 만들어줘", "ppt로 뽑아줘", "이 내용으로 장표 만들어줘", "발표자료 만들어줘", "브레인스토밍한 걸 ppt로", "이 md를 ppt로", "이 html을 ppt로", "회사 양식으로 만들어줘", "템플릿.zip으로 ppt 만들어줘" 같은 요청에는 반드시 이 스킬을 쓴다. 이미 있는 .pptx 파일을 고치는 일에는 쓰지 않는다.
 ---
 
 # PPTX 만들기
@@ -19,6 +19,7 @@ description: PowerPoint(.pptx) 파일을 만든다. 메모, 브레인스토밍 �
 
 | 받은 것 | 할 일 |
 |---|---|
+| 이미 있는 `.pptx`를 고쳐 달라는 요청 | 이 도구는 새로 만들기만 한다. 고칠 수 없다고 알리고, 내용을 새 장표로 다시 만들지 묻는다 |
 | 메모, 브레인스토밍, 대화 내용, 줄글 문서 | 아래 규칙대로 덱 파일(`.md`)을 새로 쓰고 `New-Pptx.ps1` 실행 |
 | 이미 덱처럼 생긴 `.md` (`##` 제목과 목록 위주) | 그 파일을 그대로 `New-Pptx.ps1`에 넣는다 |
 | 줄글 위주의 `.md` 보고서 | 원본은 두고, 장표용으로 간추린 덱 파일을 새로 써서 넣는다 |
@@ -109,10 +110,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | 파라미터 | 기본값 | 설명 |
 |---|---|---|
 | `-Path` | (필수) | 덱 파일(`.md`, `.json`) |
+| `-Template` | 없음 | 회사 양식. 사용자가 양식을 말했을 때만 쓴다(아래 절) |
+| `-ListTemplates` | 끔 | 양식 폴더의 양식 목록만 보여 준다. `-Path`가 없어도 된다 |
 | `-OutFile` | 덱 파일 옆 같은 이름 | 만들 `.pptx` 경로 |
-| `-Accent` | `2563EB` | 강조색(RRGGBB). 사용자가 색을 말했을 때만 쓴다 |
-| `-Font` | `Malgun Gothic` | 글꼴 |
+| `-Accent` | `2563EB` | 강조색(RRGGBB). 사용자가 색을 말했을 때만 쓴다. 양식을 쓰면 무시된다 |
+| `-Font` | `Malgun Gothic` | 글꼴. 양식을 쓰면 무시된다 |
 | `-Check` | 끔 | 파일을 만들지 않고 장별 배치와 경고만 본다 |
+
+## 회사 양식(템플릿)으로 만들 때
+
+사용자가 양식, 템플릿, 양식 파일(`.zip`, `.potx`, `.pptx`)을 말했을 때만 따른다. 자세한 것은 `references/template.md`에 있다.
+
+- **덱 파일은 똑같이 쓴다.** 양식 때문에 문법이나 내용을 바꾸지 않는다.
+- **실행에 `-Template "<양식>"`을 붙인다.** 사용자가 경로를 말했으면 경로를, 이름만 말했으면 그 이름을 그대로 넘긴다. 도구가 양식 폴더에서 찾는다.
+- **양식을 쓰라는데 무엇인지 모르면** `-ListTemplates`로 목록을 보여 주고 사용자에게 고르게 한다.
+- **양식을 말하지 않았으면 `-Template`을 붙이지 않는다.**
+- 양식을 쓸 때는 `-Accent`, `-Font`를 붙이지 않는다. 양식의 색과 글꼴이 쓰인다.
+- **`RESULT: FAIL code=6`이 나오면 멈춘다.** `-Template` 없이 다시 실행하지 않는다. `ERROR:` 문장(후보 목록 포함)을 그대로 보여 주고 어느 양식을 쓸지 사용자에게 묻는다.
+- 성공하면 `template:` 줄에 나온 양식 이름도 함께 알린다.
 
 ## 결과 확인과 안내
 
@@ -120,6 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 
 - **`warnings=0`이면** 출력 파일 경로와 슬라이드 수를 알린다.
 - **`WARN` 줄이 있으면 읽고 덱 파일을 고쳐 다시 실행한다.** 경고에는 덱 파일의 줄 번호와 고치는 방법이 들어 있다. 고칠 수 없는 경고(예: 그림 파일이 없음)는 사용자에게 그대로 전한다.
+- **같은 경고가 두 번 고친 뒤에도 남으면 더 고치지 않는다.** 그 경고를 그대로 사용자에게 전하고 끝낸다.
 - 다시 실행해도 같은 덱 파일이면 같은 결과가 나온다.
 
 자주 나오는 경고와 처리는 다음과 같다.
@@ -144,7 +160,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | `does not fit its box` | 상자 이름이 가장 작은 글자로도 상자에 안 들어간다 | 이름을 줄이고 자세한 말은 `이름[설명]`의 둘째 줄로 옮기거나 도식을 나눈다 |
 | `cross end (--x)` | Mermaid `--x` 끝은 보통 화살촉으로 그린다 | 막힘이나 중단을 뜻하면 화살표 글자에 쓴다 |
 | `has no title`, `has no text`, `nothing under it`, `code block is empty` | 빈 제목, 내용 없는 장, 빈 코드 블록 | 제목이나 내용을 채운다. 제목만 있는 장이 맞으면 `#`으로 써서 구역 장으로 만든다 |
-| `starts with # but has no space after it` | `#제목`처럼 `#` 뒤에 띄어쓰기가 없어 제목이 아니라 글로 들어갔다 | `# 제목`처럼 한 칸 띄운다 |
+| `but has no space after it` | `#제목`처럼 `#` 뒤에 띄어쓰기가 없어 제목이 아니라 글로 들어갔다 | `# 제목`처럼 한 칸 띄운다 |
 | `a numbered list starts right after the bullets of the last ### card` | 마지막 카드 목록 바로 뒤의 번호 목록이 카드 안에 들어갔다 | 장 전체의 목록이면 그 앞에 `<!-- /cards -->`를 넣는다 |
 | `only Mermaid flowchart, stateDiagram and sequenceDiagram` | 그릴 수 없는 Mermaid 종류다 | ` ```diagram `이나 표로 다시 쓴다 |
 
@@ -160,12 +176,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 |---|---|---|
 | 3 | 입력 문제. 파일이 없거나, 내용이 비었거나, 지원하지 않는 형식 | `ERROR:` 문장대로 고친다. HTML 파일이면 위 표의 HTML 줄을 따른다 |
 | 5 | 파일 쓰기 실패 | 같은 이름의 `.pptx`가 PowerPoint에 열려 있으면 닫고 다시 실행한다 |
+| 6 | 양식을 찾지 못했거나 읽지 못했다. 파일은 만들지 않았다 | 기본 모양으로 다시 만들지 않는다. `ERROR:` 문장과 후보를 보여 주고 사용자에게 묻는다 |
 | 1 | 예상하지 못한 오류 | 출력된 문장과 줄 번호를 그대로 전한다 |
 
 ## 파일 안내
 
 - `scripts/New-Pptx.ps1`: 덱 파일을 PPTX로 만드는 도구. 브라우저가 필요 없다.
 - `references/deck-markdown.md`: 덱 파일 문법 전체(도식, 그림 속성, 두 단 배치, 코드와 강조 상자).
+- `references/template.md`: 회사 양식 쓰는 법(양식 폴더, 이름 찾기, code 6, 한계).
 - `assets/samples/sample-deck.md`: 모든 요소가 든 샘플 덱.
 - `scripts/Convert-HtmlToPptx.ps1`, `scripts/extract-layout.js`: 슬라이드형 HTML을 PPTX로 바꾸는 도구(Edge 또는 Chrome 필요).
 - `references/html-path.md`, `references/html-authoring-rules.md`: HTML 경로의 사용법과 작성 규칙.

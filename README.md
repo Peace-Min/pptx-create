@@ -92,14 +92,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\N
 ## 알아 둘 한계
 
 - **모양은 도구가 정한 배치 안에서만 나온다.** 자유로운 디자인이 필요하면 HTML 경로를 쓴다.
-- **기본 모양은 한 가지다.** 흰 바탕에 강조색 하나다. 회사 템플릿은 아직 받지 않는다.
+- **기본 모양은 한 가지다.** 흰 바탕에 강조색 하나다. 회사 양식을 쓰려면 양식을 zip으로 압축해 `-Template`으로 준다([내부망 적용](docs/wiki/pptx-create-internal-network.md)의 "회사 양식 쓰기").
 - **이미 있는 `.pptx`를 고치거나 이어 붙이지 못한다.** 새로 만들기만 한다.
 - **PowerPoint 차트 개체, 애니메이션은 만들지 않는다.**
 - **Microsoft PowerPoint에서 여는 시험은 개발 PC에서 하지 못했다.** LibreOffice와 python-pptx로만 확인했다.
 
 ## 문서
 
-- [기획서](docs/pptx-create-plan.md): 목표, 범위, 구조, 결정과 이유.
+- [기획서](docs/pptx-create-plan.md): 목표, 범위, 구조, 결정과 이유. 회사 양식은 [템플릿 기획서](docs/pptx-create-template-plan.md).
 - [위키](docs/wiki/pptx-create-home.md): 개요, [덱 파일 형식](docs/wiki/pptx-create-deck-format.md), [QA](docs/wiki/pptx-create-qa.md), [내부망 적용](docs/wiki/pptx-create-internal-network.md).
 - [사용 가이드](docs/usage.md): 도구 두 개의 옵션과 종료 코드.
 
@@ -112,7 +112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\N
 skills/pptx-create/
   SKILL.md              # 스킬 계약
   scripts/              # New-Pptx.ps1, Convert-HtmlToPptx.ps1, extract-layout.js
-  references/           # 덱 파일 문법, HTML 경로, HTML 작성 규칙
+  references/           # 덱 파일 문법, 회사 양식, HTML 경로, HTML 작성 규칙
   assets/samples/       # 샘플 덱 (md, html)
 .claude/skills/pptx-create/SKILL.md   # 클론한 폴더에서 바로 쓰는 진입점
 tests/                  # 도구 두 개의 양성과 음성 경로 시험, 시험용 파일

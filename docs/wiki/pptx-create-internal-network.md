@@ -60,6 +60,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\
 
 플러그인으로 설치했으면 `/pptx-create:pptx-create`다.
 
+## 회사 양식(템플릿) 쓰기
+
+1. **양식 `.pptx`(또는 `.potx`)를 보안 프로그램이 잠그기 전에 zip으로 압축한다.** zip 하나에 양식 하나만 넣는다. 도구는 zip 안의 양식을 디스크에 풀지 않고 읽는다. zip으로 보관하는 방식이 사내 보안 규정에 맞는지는 담당자에게 한 번 확인한다.
+2. **zip을 양식 폴더에 둔다.** 기본은 `%USERPROFILE%\pptx-templates`이고, 환경 변수 `PPTX_TEMPLATES`로 바꿀 수 있다. 파일 이름이 곧 양식 이름이다(예: `보고서양식.zip`).
+3. 목록을 확인한다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-Pptx.ps1" -ListTemplates
+```
+
+4. 요청할 때 양식을 말한다. `/pptx-create 보고서양식으로 이 내용 장표 만들어줘` 또는 경로(`C:\templates\보고서양식.zip`)를 써도 된다.
+
+양식을 못 찾거나 여럿이 맞으면 도구가 종료 코드 6으로 멈추고 후보를 보여 준다. 모델은 기본 모양으로 다시 만들지 않고 어느 양식을 쓸지 묻는다.
+
 ## 모델이 하는 일
 
 1. 받은 내용을 덱 파일(`.md`)로 쓴다.
@@ -81,6 +95,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\
 | 스크립트 실행이 막힌다 | 실행 정책이나 언어 모드 문제다. 보안 담당자에게 확인한다 |
 | 장이 너무 많이 나뉜다 | 한 장에 내용이 많다. 모델에게 "장마다 요점 3개에서 5개로 줄여줘"라고 말한다 |
 | 글꼴이 다르다 | 맑은 고딕이 기본이다. 다른 글꼴은 `-Font`로 지정한다 |
+| `RESULT: FAIL code=6` | 양식을 찾지 못했거나 읽지 못했다. `ERROR:` 문장의 후보 목록을 보고 양식 이름을 정확히 말하거나, zip 하나에 양식 하나만 넣었는지 확인한다 |
 | PowerPoint가 "복구"를 묻는다 | 아직 PowerPoint에서 확인하지 못한 부분이다. 어느 덱 파일에서 그랬는지 알려 주면 고친다 |
 
 ## 처음 적용할 때 확인할 것
@@ -91,3 +106,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\
 2. 사내 LLM이 "ppt 만들어줘" 요청에 이 스킬을 쓰는가.
 3. 사내 LLM이 쓴 덱 파일에서 경고가 얼마나 나오는가.
 4. 사내 LLM이 경고를 읽고 덱 파일을 고쳐 다시 실행하는가.
+5. 실제 회사 양식 zip으로 만든 파일이 PowerPoint에서 복구 안내 없이 열리고, 양식의 로고와 바닥글이 보이는가.
+6. 사내 LLM에게 없는 양식 이름, 여러 개 맞는 이름, 양식을 말하지 않은 요청을 해 보고, code 6에서 멈추고 묻는지 본다.
