@@ -1,5 +1,11 @@
 # pptx-create QA
 
+## 2.7.0 배포 후보
+
+[배포 기준](../../RELEASE_CRITERIA.md)과 [양식 등록 안내](../../skills/pptx-create/references/template.md)를 기준으로 판정한다. 아래의 자동 선택 결과는 구버전 기록이다. 등록을 생략할 수 있는 근거로 사용하지 않는다.
+
+## 2.6.2 검증 기록
+
 2026-12-15, 개발 PC(Windows 11, Windows PowerShell 5.1, .NET Framework 4.8)에서 확인했다. 대상은 2.6.2이다.
 
 ## 요약

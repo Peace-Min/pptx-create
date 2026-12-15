@@ -12,7 +12,7 @@ Python, Node, 인터넷은 필요 없다. Edge는 HTML 변환기를 쓸 때만 �
 
 ## 1. 반입
 
-이 저장소 폴더를 통째로 반입한다. 예: `C:\tools\pptx-create`.
+배포 ZIP을 풀고 숨김 폴더인 `.claude`, `.claude-plugin`을 포함한 전체를 반입한다. 개발 저장소를 사용하는 경우에도 `skills` 아래의 스크립트를 모두 유지한다. 예: `C:\tools\pptx-create`.
 
 ## 2. 사전 확인
 
@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\tools\pptx-create\skills\
 powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-Pptx.ps1" -ListTemplates
 ```
 
-   목록의 `cover=`, `content=`, `section=`, `titleOnly=`가 도구가 쓸 레이아웃이다. `content=`가 본문 레이아웃(예: "제목+본문")이 아니라 표지 같은 레이아웃이면 결과가 이상하게 나온다. 그 줄을 그대로 개발 쪽에 알려 준다.
+   목록은 추천값이다. 2.7.0으로 업그레이드하는 경우에도 처음 한 번은 [양식 등록 절차](../../skills/pptx-create/references/template.md)를 따른다. `-InspectTemplate`에서 번호와 이름을 확인하고 사용자가 승인한 조합만 `-RegisterTemplate`으로 저장한다. 같은 원본을 다시 압축한 경우는 기존 등록이 유지된다. 설정은 PC의 사용자 계정마다 별도이며, 양식이 바뀌면 다시 확인한다. `scripts` 폴더 전체를 함께 반입한다.
 
 4. 요청할 때 양식을 말한다. `/pptx-create 보고서양식으로 이 내용 장표 만들어줘` 또는 경로(`C:\templates\보고서양식.zip`)를 써도 된다.
 
@@ -80,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 
 1. 받은 내용을 덱 파일(`.md`)로 쓴다.
 2. `New-Pptx.ps1`을 실행한다.
-3. `WARN` 줄을 읽고 덱 파일을 고쳐 다시 실행한다.
+3. 덱에서 해결할 수 있는 경고만 수정한다. 경고 종류가 달라져도 수정은 요청 전체에서 최대 2회다.
 4. 출력 파일 경로와 슬라이드 수를 알려 준다.
 
 덱 파일은 `.pptx` 옆에 남는다. 사람이 직접 고쳐서 도구를 다시 실행해도 된다.
@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<스킬경로>\scripts\New-
 | 스크립트 실행이 막힌다 | 실행 정책이나 언어 모드 문제다. 보안 담당자에게 확인한다 |
 | 장이 너무 많이 나뉜다 | 한 장에 내용이 많다. 모델에게 "장마다 요점 3개에서 5개로 줄여줘"라고 말한다 |
 | 글꼴이 다르다 | 맑은 고딕이 기본이다. 다른 글꼴은 `-Font`로 지정한다 |
-| `RESULT: FAIL code=6` | 양식을 찾지 못했거나 읽지 못했다. `ERROR:` 문장의 후보 목록을 보고 양식 이름을 정확히 말하거나, zip 하나에 양식 하나만 넣었는지 확인한다 |
+| `RESULT: FAIL code=6` | 미등록·변경된 양식은 등록 절차를 따른다. 출력 경로가 원본과 같으면 다른 이름을 쓴다. 그 외에는 `ERROR:` 문장의 후보 목록을 보고 양식 이름을 정확히 말하거나, zip 하나에 양식 하나만 넣었는지 확인한다 |
 | PowerPoint가 "복구"를 묻는다 | 아직 PowerPoint에서 확인하지 못한 부분이다. 어느 덱 파일에서 그랬는지 알려 주면 고친다 |
 
 ## 처음 적용할 때 확인할 것

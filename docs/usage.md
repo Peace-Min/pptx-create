@@ -19,7 +19,7 @@
 
 저장소 폴더에서 Claude Code를 시작해 쓰는 경우에는 `/pptx-create`다.
 
-모델은 받은 내용을 덱 파일로 쓰고 `New-Pptx.ps1`을 실행한 뒤, 경고가 있으면 덱 파일을 고쳐 다시 실행한다.
+모델은 받은 내용을 덱 파일로 쓰고 `New-Pptx.ps1`을 실행한 뒤, 덱에서 해결 가능한 경고만 모아 최대 2회 수정한다. 양식 문제로 원문을 줄이지 않는다.
 
 ## New-Pptx.ps1
 
@@ -34,7 +34,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\N
 | `-Accent` | `2563EB` | 강조색(RRGGBB). 덱 파일의 `accent`보다 우선한다 |
 | `-Font` | `Malgun Gothic` | 글꼴. 덱 파일의 `font`보다 우선한다 |
 | `-Check` | 끔 | 파일을 만들지 않고 장별 배치와 경고만 출력한다 |
-| `-Template` | 없음 | 회사 양식. 양식 `.pptx`나 `.potx` 하나가 든 `.zip`(디스크에 풀지 않고 읽는다), `.pptx`, `.potx`, 또는 양식 폴더에서 찾을 이름 |
+| `-Template` | 없음 | [최초 1회 등록](../skills/pptx-create/references/template.md)한 회사 양식. 양식 `.pptx`나 `.potx` 하나가 든 `.zip`(디스크에 풀지 않고 읽는다), `.pptx`, `.potx`, 또는 양식 폴더에서 찾을 이름 |
+| `-InspectTemplate` | 끔 | `-Template`과 함께 사용한다. 등록하지 않고 번호, 해시, 추천값과 기존 등록값을 조회한다 |
+| `-RegisterTemplate` | 없음 | 승인한 번호 조합을 저장한다. 조회한 `-TemplateHash`를 같이 전달해 원본 변경을 검사한다 |
 | `-ListTemplates` | 끔 | 양식 폴더(`PPTX_TEMPLATES`, 없으면 `%USERPROFILE%\pptx-templates`)의 양식 목록만 출력한다 |
 
 ### 출력 읽기
@@ -51,7 +53,7 @@ RESULT: OK slides=8 placeholders=13 tables=1 pictures=1 shapes=11 connectors=5 n
 - `WARN` 줄에는 덱 파일의 줄 번호, 슬라이드 번호, 고치는 방법이 들어 있다.
 - 마지막 줄은 항상 `RESULT: OK ...` 또는 `RESULT: FAIL code=N`이다.
 
-종료 코드는 `0` 성공, `3` 입력 문제(파일 없음, 빈 내용, 지원하지 않는 형식, 출력 경로 오류), `5` 파일 쓰기 실패, `6` 양식을 찾지 못했거나 읽지 못함(파일을 만들지 않는다), `1` 예상하지 못한 오류다. **내용 때문에 실패하지는 않는다.** 넘치거나 모르는 문법은 경고를 내고 계속한다.
+종료 코드는 `0` 성공, `3` 입력 문제(파일 없음, 빈 내용, 지원하지 않는 형식, 출력 경로 오류), `5` 파일 쓰기 실패, `6` 양식 선택·등록·읽기 오류 또는 원본과 출력 경로 충돌(파일을 만들지 않는다), `1` 예상하지 못한 오류다. **내용 때문에 실패하지는 않는다.** 넘치거나 모르는 문법은 경고를 내고 계속한다.
 
 덱 파일 문법은 [덱 파일 형식](wiki/pptx-create-deck-format.md)에 있다.
 

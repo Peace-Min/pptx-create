@@ -616,6 +616,17 @@ try { $r = Invoke-Tool @('-Path', $sample, '-OutFile', $locked) } finally { $fs.
 Assert ($r.Code -eq 5 -and $r.Text -match 'RESULT: FAIL code=5') 'a locked output file -> 5'
 
 Write-Host '[7b] templates: a company template kept as a zip, read in memory'
+$savedLayouts = $env:PPTX_LAYOUTS
+$savedTemplates = $env:PPTX_TEMPLATES
+try {
+$env:PPTX_LAYOUTS = Join-Path $work 'layouts'
+$registered = @{}
+function Register-Fixture([string]$File) {
+    if ($registered.ContainsKey($File)) { return }
+    $reg = Invoke-Tool @('-Template', $File, '-RegisterTemplate', 'suggested')
+    if ($reg.Code -ne 0) { throw "Fixture registration failed for $File : $($reg.Text)" }
+    $registered[$File] = $true
+}
 $mkTpl = Join-Path $repo 'tests\New-TestTemplate.ps1'
 function New-Tpl([string]$Name, [string[]]$More) {
     $o = Join-Path $work $Name
@@ -665,6 +676,13 @@ function Test-TplDeck([string]$File, [double]$MinTop) {
 }
 $t1 = New-Tpl 't1.zip' @('-Aspect', '4:3', '-KoreanNames', '-BodyIdx', '13', '-Logo')
 $o = Join-Path $work 'tpl1.pptx'
+$r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t1)
+Assert ($r.Code -eq 6 -and -not (Test-Path -LiteralPath $o)) 'an unregistered template fails closed, leaving no output'
+$r = Invoke-Tool @('-Template', $t1, '-InspectTemplate')
+Assert ($r.Code -eq 0) 'template candidates can be inspected before registration'
+$r = Invoke-Tool @('-Path', $sample, '-Check', '-Template', $t1)
+Assert ($r.Code -eq 6) 'inspection alone does not register a template, even for -Check'
+Register-Fixture $t1
 $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t1, '-Accent', 'C00000')
 Assert ($r.Code -eq 0 -and $r.Text -match 'template: t1 ') '4:3 zip template: exit 0 and the template is named in the result'
 $d = Test-TplDeck $o 100
@@ -682,6 +700,7 @@ try { $sx = (Read-Xml ($p.GetPart((New-Object Uri('/ppt/slides/slide1.xml', [Uri
 Assert ($r.Code -eq 0 -and $d.ok -and $sx -match '<p:ph idx="13"' -and $sx -match '<a:tbl>' -and $d.layouts[0] -match 'slideLayout3') "two columns on a template: the list is the template's body placeholder (idx 13) beside a real table:$($d.msg)"
 
 $t2 = New-Tpl 't2.pptx' @('-ContentTop', '150', '-Font', 'No Such Font Test')
+Register-Fixture $t2
 $o = Join-Path $work 'tpl2.pptx'
 $r = Invoke-Tool @('-Path', $sample, '-OutFile', $o, '-Template', $t2)
 $d = Test-TplDeck $o 150
@@ -744,7 +763,9 @@ $rmin = Join-Path $tc 'r-min.md'; $rlong = Join-Path $tc 'r-long.md'
 function Invoke-Tpl([string]$Tpl, [string]$Deck = $rmin) {
     $o = Join-Path $work ("c-" + [IO.Path]::GetFileNameWithoutExtension($Tpl) + '-' + [IO.Path]::GetFileNameWithoutExtension($Deck) + '.pptx')
     if (Test-Path -LiteralPath $o) { Remove-Item -LiteralPath $o }
-    $r = Invoke-Tool @('-Path', $Deck, '-OutFile', $o, '-Template', (Join-Path $tc $Tpl))
+    $tplFile = Join-Path $tc $Tpl
+    if ($Tpl -ne 'T21-strict.pptx') { Register-Fixture $tplFile }
+    $r = Invoke-Tool @('-Path', $Deck, '-OutFile', $o, '-Template', $tplFile)
     $r.Out = $o
     return $r
 }
@@ -839,7 +860,7 @@ try {
     Assert ($r.Code -eq 0 -and $r.Text -match 'template: Corp 2026\.1 ') "'Corp 2026.1' picks Corp 2026.1, not Corp 2026"
     $r = Invoke-Tool @('-ListTemplates')
     Assert ($r.Code -eq 0 -and $r.Text -match 'templates=3' -and $r.Text -match 'Corp 2026 result.*made by this tool') 'a deck this tool made, saved in the template folder, is listed and marked as made by this tool'
-    Assert ($r.Text -match "content='Title and Content'" -and $r.Text -match 'footers=') '-ListTemplates shows the layouts the tool will use and the footers'
+    Assert ($r.Text -match "content='Title and Content'" -and $r.Text -match 'footers=') '-ListTemplates shows the suggested layouts and the footers'
 } finally { $env:PPTX_TEMPLATES = $oldEnv }
 
 Write-Host '[7d] templates of the 2.6.1 review (layout order, cover master, fixed spacing, dark art)'
@@ -908,6 +929,7 @@ New-Item -ItemType Directory -Force $f | Out-Null
 [void](Invoke-Tool @('-Path', $rmin, '-OutFile', (Join-Path $f 'Team style.pptx')))
 $env:PPTX_TEMPLATES = $f
 try {
+    Register-Fixture (Join-Path $f 'Team style.pptx')
     $l = Invoke-Tool @('-ListTemplates')
     $r1 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Team style')
     $r2 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Team')
@@ -938,11 +960,19 @@ Assert ($r.Code -eq 0 -and $r.Text -match 'covers only') 'a body placeholder nar
 $r = Invoke-Tpl 'N07-footers-on-layouts-only.pptx'
 Assert ($r.Code -eq 0 -and (Get-SlideXml $r.Out 2) -match 'type="sldNum"') 'footers switched on only in the layouts are added'
 
+} finally {
+    $env:PPTX_LAYOUTS = $savedLayouts
+    $env:PPTX_TEMPLATES = $savedTemplates
+}
+
 Write-Host '[8] housekeeping'
 $bytes = [IO.File]::ReadAllBytes($script)
 Assert (@($bytes | Where-Object { $_ -gt 127 }).Count -eq 0) 'New-Pptx.ps1 is ASCII only'
 # the warning tables in the skill docs must quote what the tool really prints
 $src = [IO.File]::ReadAllText($script)
+$registration = Join-Path (Split-Path -Parent $script) 'TemplateRegistration.ps1'
+Assert (@([IO.File]::ReadAllBytes($registration) | Where-Object { $_ -gt 127 }).Count -eq 0) 'TemplateRegistration.ps1 is ASCII only'
+$src += [IO.File]::ReadAllText($registration)
 $miss = New-Object System.Collections.ArrayList
 $bt = [string][char]96
 foreach ($doc in @('skills\pptx-create\SKILL.md', 'skills\pptx-create\references\template.md', 'skills\pptx-create\references\deck-markdown.md')) {

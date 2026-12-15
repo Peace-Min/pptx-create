@@ -9,6 +9,8 @@
 
 저장소, 마켓플레이스, 플러그인, 스킬 이름이 모두 `pptx-create`다. 2.0.0까지는 저장소와 플러그인 이름이 `html-to-pptx`였다. 그 이름으로 설치했으면 지우고 새 이름으로 다시 설치한다.
 
+[배포 기준과 검증 명령](RELEASE_CRITERIA.md)
+
 ## 설치
 
 ### 1. 마켓플레이스로 설치 (GitHub에 접근할 수 있는 PC)
@@ -92,7 +94,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\N
 ## 알아 둘 한계
 
 - **모양은 도구가 정한 배치 안에서만 나온다.** 자유로운 디자인이 필요하면 HTML 경로를 쓴다.
-- **기본 모양은 한 가지다.** 흰 바탕에 강조색 하나다. 회사 양식을 쓰려면 양식을 zip으로 압축해 `-Template`으로 준다([내부망 적용](docs/wiki/pptx-create-internal-network.md)의 "회사 양식 쓰기").
+- **기본 모양은 한 가지다.** 흰 바탕에 강조색 하나다. 2.7.0부터 회사 양식을 쓰려면 [최초 1회 레이아웃을 확인하고 등록](skills/pptx-create/references/template.md)한다. 등록한 양식은 `-Template`으로 재사용한다([내부망 적용](docs/wiki/pptx-create-internal-network.md)의 "회사 양식 쓰기").
 - **이미 있는 `.pptx`를 고치거나 이어 붙이지 못한다.** 새로 만들기만 한다.
 - **PowerPoint 차트 개체, 애니메이션은 만들지 않는다.**
 - **Microsoft PowerPoint에서 여는 시험은 개발 PC에서 하지 못했다.** LibreOffice와 python-pptx로만 확인했다.
@@ -111,7 +113,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills\pptx-create\scripts\N
   plugin.json           # 플러그인 정의
 skills/pptx-create/
   SKILL.md              # 스킬 계약
-  scripts/              # New-Pptx.ps1, Convert-HtmlToPptx.ps1, extract-layout.js
+  scripts/              # New-Pptx.ps1, TemplateRegistration.ps1, Convert-HtmlToPptx.ps1, extract-layout.js
   references/           # 덱 파일 문법, 회사 양식, HTML 경로, HTML 작성 규칙
   assets/samples/       # 샘플 덱 (md, html)
 .claude/skills/pptx-create/SKILL.md   # 클론한 폴더에서 바로 쓰는 진입점
