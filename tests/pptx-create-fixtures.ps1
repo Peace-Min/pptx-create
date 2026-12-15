@@ -838,9 +838,105 @@ try {
     $r = Invoke-Tool @('-Path', $rmin, '-OutFile', (Join-Path $work 'c-dot.pptx'), '-Template', 'Corp 2026.1')
     Assert ($r.Code -eq 0 -and $r.Text -match 'template: Corp 2026\.1 ') "'Corp 2026.1' picks Corp 2026.1, not Corp 2026"
     $r = Invoke-Tool @('-ListTemplates')
-    Assert ($r.Code -eq 0 -and $r.Text -match 'templates=2' -and $r.Text -cnotmatch 'Corp 2026 result') 'a deck this tool made, saved in the template folder, is not listed as a template'
+    Assert ($r.Code -eq 0 -and $r.Text -match 'templates=3' -and $r.Text -match 'Corp 2026 result.*made by this tool') 'a deck this tool made, saved in the template folder, is listed and marked as made by this tool'
     Assert ($r.Text -match "content='Title and Content'" -and $r.Text -match 'footers=') '-ListTemplates shows the layouts the tool will use and the footers'
 } finally { $env:PPTX_TEMPLATES = $oldEnv }
+
+Write-Host '[7d] templates of the 2.6.1 review (layout order, cover master, fixed spacing, dark art)'
+$dtwo = Join-Path $tc 'd-two.md'
+function Get-Picks([string]$Tpl) {
+    $f = Join-Path $work 'picks'; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force }
+    New-Item -ItemType Directory -Force $f | Out-Null
+    Copy-Item -LiteralPath (Join-Path $tc $Tpl) -Destination $f
+    $env:PPTX_TEMPLATES = $f
+    try { $r = Invoke-Tool @('-ListTemplates') } finally { Remove-Item Env:PPTX_TEMPLATES }
+    return $r.Text
+}
+function Get-LayoutName([string]$File, [int]$N) {
+    $p = [System.IO.Packaging.Package]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    try {
+        $s = $p.GetPart((New-Object Uri("/ppt/slides/slide$N.xml", [UriKind]::Relative)))
+        $rel = @($s.GetRelationshipsByType('http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout'))[0]
+        $lx = Read-Xml ($p.GetPart([System.IO.Packaging.PackUriHelper]::ResolvePartUri($s.Uri, $rel.TargetUri)))
+        return $lx.DocumentElement.SelectSingleNode('*[local-name()="cSld"]').GetAttribute('name')
+    } finally { $p.Close() }
+}
+# Korean layout names, written as char codes (this file is ASCII)
+function K([int[]]$C) { return -join ($C | ForEach-Object { [char]$_ }) }
+$kCover = K @(0xD45C, 0xC9C0); $kSec = K @(0xAC04, 0xC9C0); $kTwoNarrow = K @(0x32, 0xB2E8)
+
+# N1: cust layouts in another order: the cover is the cover layout, not the narrow two-column one
+$r = Invoke-Tpl 'N02-order-content-first.pptx' $dtwo
+Assert ($r.Code -eq 0 -and (Get-LayoutName $r.Out 1) -eq $kCover -and (Get-LayoutName $r.Out 5) -eq $kSec) "layouts in another order: cover on the cover layout, section on the divider ($(Get-LayoutName $r.Out 1), $(Get-LayoutName $r.Out 5))"
+$r = Invoke-Tpl 'N03-closing-before-section.pptx' $dtwo
+Assert ($r.Code -eq 0 -and (Get-LayoutName $r.Out 5) -eq $kSec) "a closing layout listed before the divider: the section slide is on the divider ($(Get-LayoutName $r.Out 5))"
+$r = Invoke-Tpl 'N15-cover-big-description.pptx'
+Assert ($r.Code -eq 0 -and (Get-LayoutName $r.Out 1) -like "$kCover*") "a cover layout with a large description box is still the cover ($(Get-LayoutName $r.Out 1))"
+# N2: cover and divider on their own master
+$r = Invoke-Tpl 'N06-cover-master-body-master.pptx' $dtwo
+Assert ($r.Code -eq 0 -and (Get-LayoutName $r.Out 1) -eq "M1 $kCover" -and (Get-LayoutName $r.Out 5) -eq "M1 $kSec" -and (Get-LayoutName $r.Out 4) -like 'M2*') "a cover master beside the body master: cover and section use the cover master ($(Get-LayoutName $r.Out 1), $(Get-LayoutName $r.Out 5))"
+$lt = Get-Picks 'N06-cover-master-body-master.pptx'
+Assert ($lt -match "cover='M1 " -and $lt -match "section='M1 ") "-ListTemplates names the cover and divider on the cover master"
+# N3: the design master wins when there are no example slides
+$r = Invoke-Tpl 'N18-design-on-2nd-master-no-slides.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match '= Dark Title and Content' -and $r.Text -match 'dark background') 'no example slides: the master with the company design is used, and its dark background is reported'
+# N4: a fixed line spacing in points is measured
+$r = Invoke-Tpl 'N19-linespacing-points.pptx' $rlong
+Assert ($r.Code -eq 0 -and (Test-TplDeck $r.Out 0).slides -ge 4 -and $r.Text -match 'split into') "a fixed 42 pt line spacing: the 14-item list is split over slides ($((Test-TplDeck $r.Out 0).slides) slides)"
+# N5: a key-message box under the body is not a second column
+$r = Invoke-Tpl 'N04b-keybox-styled.pptx' $dtwo
+$sx = Get-SlideXml $r.Out 2
+Assert ($r.Code -eq 0 -and $sx -notmatch 'idx="12"' -and $r.Text -notmatch 'Two Content') 'a key-message box under the body is never filled as a column'
+# N6: a dark gradient background is reported
+$r = Invoke-Tpl 'N13-dark-gradient-normal-clrmap.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match 'dark background') 'a dark gradient background (normal color map) gives the dark-template warning'
+# N7: a zip and a pptx of the same name: the file name with its extension picks one
+$f = Join-Path $work 'dup'; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force }
+New-Item -ItemType Directory -Force $f | Out-Null
+Copy-Item -LiteralPath (Join-Path $tc 'T01-pyd-default.pptx') -Destination (Join-Path $f 'Report.pptx')
+Compress-Archive -Path (Join-Path $f 'Report.pptx') -DestinationPath (Join-Path $f 'Report.zip') -Force
+$env:PPTX_TEMPLATES = $f
+try {
+    $r1 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Report')
+    $r2 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Report.zip')
+} finally { Remove-Item Env:PPTX_TEMPLATES }
+Assert ($r1.Code -eq 6 -and $r1.Text -match 'extension') 'the same name as zip and pptx: exit 6 asks for the name with its extension'
+Assert ($r2.Code -eq 0) 'the same name as zip and pptx: Report.zip then picks the zip'
+# m1: a deck made by this tool is listed and used when named in full, never by part of a name
+$f = Join-Path $work 'made'; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force }
+New-Item -ItemType Directory -Force $f | Out-Null
+[void](Invoke-Tool @('-Path', $rmin, '-OutFile', (Join-Path $f 'Team style.pptx')))
+$env:PPTX_TEMPLATES = $f
+try {
+    $l = Invoke-Tool @('-ListTemplates')
+    $r1 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Team style')
+    $r2 = Invoke-Tool @('-Path', $rmin, '-Check', '-Template', 'Team')
+} finally { Remove-Item Env:PPTX_TEMPLATES }
+Assert ($l.Text -match 'Team style' -and $l.Text -match 'made by this tool') '-ListTemplates shows a deck made by this tool, marked as such'
+Assert ($r1.Code -eq 0 -and $r2.Code -eq 6) 'such a deck is used by its full name, not by part of it'
+# m2: an embedded template font goes with the deck
+$r = Invoke-Tpl 'N14-embedded-font.pptx'
+$px = Get-PartText $r.Out '/ppt/presentation.xml'
+Assert ($r.Code -eq 0 -and $px -match 'embeddedFontLst' -and $px -match 'embedTrueTypeFonts="1"' -and $r.Text -match 'embeds the font') 'a font embedded in the template is kept in the deck'
+Assert ((Test-TplDeck $r.Out 0).ok) "the deck with the embedded font passes the package check:$((Test-TplDeck $r.Out 0).msg)"
+# m3: a date typed on the example slide becomes a date field
+$r = Invoke-Tpl 'N08-hf-off-on-cover-fixed-date.pptx'
+$sx = Get-SlideXml $r.Out 2
+Assert ($r.Code -eq 0 -and $sx -match 'type="datetime' -and $sx -notmatch '2023\.01\.01') 'a fixed old date on the example slide becomes a date field'
+Assert ((Get-SlideXml $r.Out 1) -notmatch 'type="dt"') 'a cover layout that switches footers off gets none'
+# m4: a vertical-text layout is never the title-only layout
+$r = Invoke-Tpl 'N16-vertical-first.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -notmatch '= \S*vert' -and (Get-LayoutName $r.Out 3) -notmatch '(?i)vert') "a vertical-text layout is not used for title-only slides ($(Get-LayoutName $r.Out 3))"
+# m5: a section description does not go into a small number box
+$r = Invoke-Tpl 'N04-body-plus-keybox.pptx' $dtwo
+$sx = Get-SlideXml $r.Out 5
+Assert ($r.Code -eq 0 -and $sx -match 'Subtitle' -and $sx -notmatch '<p:ph [^>]*idx="11"[^>]*/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:r') 'the section description is not folded into the small number box'
+# m7: a body that spans only part of the width is reported
+$r = Invoke-Tpl 'N10-picture-placeholders.pptx'
+Assert ($r.Code -eq 0 -and $r.Text -match 'covers only') 'a body placeholder narrower than the title is reported'
+# m8: footers switched on only in the layouts
+$r = Invoke-Tpl 'N07-footers-on-layouts-only.pptx'
+Assert ($r.Code -eq 0 -and (Get-SlideXml $r.Out 2) -match 'type="sldNum"') 'footers switched on only in the layouts are added'
 
 Write-Host '[8] housekeeping'
 $bytes = [IO.File]::ReadAllBytes($script)

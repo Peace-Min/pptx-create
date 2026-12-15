@@ -87,7 +87,7 @@ function Get-TemplateKey([string]$s) {
 function Get-TemplateFiles {
     $dir = Get-TemplateFolder
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
-    return @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension.ToLowerInvariant() -in @('.zip', '.pptx', '.potx') -and $_.Name -notlike '~$*' -and -not (Test-MadeByTool $_.FullName) } | Sort-Object Name)
+    return @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension.ToLowerInvariant() -in @('.zip', '.pptx', '.potx') -and $_.Name -notlike '~$*' } | Sort-Object Name)
 }
 function Test-MadeByTool([string]$File) {
     # decks this tool wrote carry its notes theme (template mode) or its own theme name
@@ -121,15 +121,18 @@ function Resolve-Template([string]$Spec) {
     if ($s -match '[\\/]') {
         Stop-Run 6 "Template file not found: $s. Templates in ${dir}: $names"
     }
+    $byName = @($files | Where-Object { $_.Name -eq [IO.Path]::GetFileName($s) })
+    if ($byName.Count -eq 1) { return $byName[0].FullName }
     $key = Get-TemplateKey ([IO.Path]::GetFileName($s))
     if (-not $key) { Stop-Run 6 "No template name was given. Templates in ${dir}: $names" }
     $exact = @($files | Where-Object { (Get-TemplateKey $_.Name) -eq $key })
     if ($exact.Count -eq 1) { return $exact[0].FullName }
-    $part = @($files | Where-Object { (Get-TemplateKey $_.Name).Contains($key) })
+    # a deck this tool wrote and saved in the folder is not picked by part of a name
+    $part = @($files | Where-Object { (Get-TemplateKey $_.Name).Contains($key) -and -not (Test-MadeByTool $_.FullName) })
     if ($exact.Count -eq 0 -and $part.Count -eq 1) { return $part[0].FullName }
     if (-not $files.Count) { Stop-Run 6 "Template '$s' not found: the template folder $dir holds no .zip, .pptx or .potx file. Put the template there (zipped), or give its full path." }
     $cand = @($(if ($exact.Count -gt 1) { $exact } elseif ($part.Count -gt 1) { $part }))
-    if ($cand.Count -gt 1) { Stop-Run 6 "Template '$s' matches more than one template: $(($cand | ForEach-Object { $_.Name }) -join ', '). Ask the user which one, then give its full name or path." }
+    if ($cand.Count -gt 1) { Stop-Run 6 "Template '$s' matches more than one template: $(($cand | ForEach-Object { $_.Name }) -join ', '). Ask the user which one, then give its file name with the extension (e.g. $($cand[0].Name)) or its full path." }
     Stop-Run 6 "Template '$s' not found in ${dir}. Templates there: $names. Ask the user which one to use."
 }
 function Read-TemplateBytes([string]$File) {
@@ -207,9 +210,62 @@ function Get-TplLnSpc($Xd, [string]$Path) {
     if ($null -ne $n -and $n.HasAttribute('val')) { return [double]$n.GetAttribute('val') / 100000 }
     return 0.0
 }
-function Test-TplDark($Xd) {
-    # $true for a dark background: the color map puts the background on a dark color, or a dark fill is set
+function Get-TplLnPts($Xd, [string]$Path) {
+    # a fixed line spacing in points (Format Paragraph, line spacing "Exactly"), or 0
     $ns = Get-TplNs $Xd
+    $n = $Xd.SelectSingleNode($Path + '/a:lnSpc/a:spcPts', $ns)
+    if ($null -ne $n -and $n.HasAttribute('val')) { return [double]$n.GetAttribute('val') / 100 }
+    return 0.0
+}
+function Get-HexLum([string]$v) {
+    if ($v -notmatch '^[0-9A-Fa-f]{6}$') { return -1.0 }
+    $r = [Convert]::ToInt32($v.Substring(0, 2), 16); $g = [Convert]::ToInt32($v.Substring(2, 2), 16); $b = [Convert]::ToInt32($v.Substring(4, 2), 16)
+    return (0.299 * $r + 0.587 * $g + 0.114 * $b) / 255
+}
+function Get-PictureLum([byte[]]$Bytes) {
+    # the mean brightness of a background picture (0 dark .. 1 light), or -1 when it cannot be read
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $img = [System.Drawing.Image]::FromStream((New-Object IO.MemoryStream(, $Bytes)))
+        try {
+            $bm = New-Object System.Drawing.Bitmap($img, 24, 24)
+            $sum = 0.0
+            for ($y = 0; $y -lt 24; $y++) { for ($x = 0; $x -lt 24; $x++) { $c = $bm.GetPixel($x, $y); $sum += (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B) / 255 } }
+            $bm.Dispose()
+            return $sum / 576
+        } finally { $img.Dispose() }
+    } catch { return -1.0 }
+}
+function Test-TplDark($Xd, $PartUri = $null, $Pkg = $null) {
+    # $true for a dark background: the color map puts the background on a dark color, a dark fill,
+    # gradient or picture is set, or the text style is light (white text means a dark background)
+    $ns = Get-TplNs $Xd
+    $grad = @($Xd.SelectNodes('//p:cSld/p:bg/p:bgPr/a:gradFill//a:gs/a:srgbClr', $ns))
+    if ($grad.Count) {
+        $lum = 0.0; foreach ($g in $grad) { $lum += [Math]::Max(0, (Get-HexLum $g.GetAttribute('val'))) }
+        if ($lum / $grad.Count -lt 0.4) { return $true }
+    }
+    $gs = @($Xd.SelectNodes('//p:cSld/p:bg/p:bgPr/a:gradFill//a:gs/a:schemeClr', $ns))
+    if ($gs.Count -and @($gs | Where-Object { $_.GetAttribute('val') -in @('dk1', 'dk2', 'tx1', 'tx2') }).Count -ge [Math]::Ceiling($gs.Count / 2)) { return $true }
+    $blip = $Xd.SelectSingleNode('//p:cSld/p:bg/p:bgPr/a:blipFill/a:blip', $ns)
+    if ($null -ne $blip -and $null -ne $Pkg -and $null -ne $PartUri) {
+        try {
+            $part = $Pkg.GetPart($(if ($PartUri -is [Uri]) { $PartUri } else { $PartUri.Uri }))
+            $rel = $part.GetRelationship($blip.GetAttribute('embed', $TPL_NS_R))
+            $ip = $Pkg.GetPart([System.IO.Packaging.PackUriHelper]::ResolvePartUri($part.Uri, $rel.TargetUri))
+            $bs = New-Object IO.MemoryStream; $st = $ip.GetStream([IO.FileMode]::Open, [IO.FileAccess]::Read)
+            try { $st.CopyTo($bs) } finally { $st.Dispose() }
+            $pl = Get-PictureLum $bs.ToArray()
+            if ($pl -ge 0 -and $pl -lt 0.4) { return $true }
+        } catch { }
+    }
+    foreach ($tp2 in @('/p:sldMaster/p:txStyles/p:bodyStyle/a:lvl1pPr/a:defRPr/a:solidFill', '/p:sldMaster/p:txStyles/p:titleStyle/a:lvl1pPr/a:defRPr/a:solidFill')) {
+        $f = $Xd.SelectSingleNode($tp2, $ns)
+        if ($null -eq $f) { continue }
+        $c = $f.SelectSingleNode('a:srgbClr', $ns); $s2 = $f.SelectSingleNode('a:schemeClr', $ns)
+        if ($null -ne $c -and (Get-HexLum $c.GetAttribute('val')) -gt 0.8) { return $true }
+        if ($null -ne $s2 -and $s2.GetAttribute('val') -in @('bg1', 'lt1')) { return $true }
+    }
     foreach ($cm in $Xd.SelectNodes('//p:clrMap | //p:clrMapOvr/a:overrideClrMapping', $ns)) {
         if ($cm.GetAttribute('bg1') -in @('dk1', 'dk2')) { return $true }
     }
@@ -280,7 +336,7 @@ function Read-Template([string]$File) {
                 $su = [System.IO.Packaging.PackUriHelper]::ResolvePartUri($presUri, $sr.TargetUri)
                 $spart = $tp.GetPart($su)
                 foreach ($ph in (Get-TplPhs (Get-TplXml $spart))) {
-                    if ((Get-TplRole $ph['type']) -eq 'foot' -and -not $slideFoot.ContainsKey($ph['type'])) { $slideFoot[$ph['type']] = $ph['text'] }
+                    if ((Get-TplRole $ph['type']) -eq 'foot' -and -not $slideFoot.ContainsKey($ph['type'])) { $slideFoot[$ph['type']] = $(if ($ph['type'] -eq 'dt') { '' } else { $ph['text'] }) }
                 }
                 foreach ($lr in $spart.GetRelationshipsByType("$TPL_NS_R/slideLayout")) {
                     $lpart = $tp.GetPart([System.IO.Packaging.PackUriHelper]::ResolvePartUri($su, $lr.TargetUri))
@@ -291,9 +347,47 @@ function Read-Template([string]$File) {
                 }
             } catch { }
         }
+        $t['used'] = $useCount
         $t['master'] = [string]$t['masters'][0]['uri']
         $best = 0
         foreach ($m in $t['masters']) { $c = $(if ($useCount.ContainsKey($m['uri'])) { $useCount[$m['uri']] } else { 0 }); if ($c -gt $best) { $best = $c; $t['master'] = [string]$m['uri'] } }
+        if ($best -eq 0 -and $t['masters'].Count -gt 1) {
+            # no example slides: the master with the company design (own theme name, background,
+            # logo or other drawings) beats a leftover Office master
+            $top = -1
+            foreach ($m in $t['masters']) {
+                $mp = $tp.GetPart((New-Object Uri($m['uri'], [UriKind]::Relative)))
+                $mx = Get-TplXml $mp; $mns = Get-TplNs $mx
+                $sc = 0
+                if ($null -ne $mx.SelectSingleNode('/p:sldMaster/p:cSld/p:bg/p:bgPr', $mns)) { $sc += 2 }
+                $sc += @($mx.SelectNodes('/p:sldMaster/p:cSld/p:spTree/p:pic | /p:sldMaster/p:cSld/p:spTree/p:sp[not(p:nvSpPr/p:nvPr/p:ph)]', $mns)).Count
+                foreach ($r in $mp.GetRelationshipsByType("$TPL_NS_R/theme")) {
+                    $th = Get-TplXml ($tp.GetPart([System.IO.Packaging.PackUriHelper]::ResolvePartUri($mp.Uri, $r.TargetUri)))
+                    if ($th.DocumentElement.GetAttribute('name') -notmatch '^(Office|$)') { $sc += 2 }
+                }
+                if ($sc -gt $top) { $top = $sc; $t['master'] = [string]$m['uri'] }
+            }
+        }
+        # fonts embedded in the template go with it, or PCs without them show another font
+        $t['fonts'] = New-Object System.Collections.ArrayList; $t['fontLst'] = ''
+        $efl = $px.SelectSingleNode('/p:presentation/p:embeddedFontLst', $pns)
+        if ($null -ne $efl) {
+            $k = 0
+            foreach ($at in @($efl.SelectNodes('.//@*'))) {
+                if ($at.NamespaceURI -ne $TPL_NS_R) { continue }
+                try {
+                    $fr = $presPart.GetRelationship($at.Value)
+                    $fu = [System.IO.Packaging.PackUriHelper]::ResolvePartUri($presUri, $fr.TargetUri)
+                    $fp = $tp.GetPart($fu)
+                    $fs = New-Object IO.MemoryStream; $st = $fp.GetStream([IO.FileMode]::Open, [IO.FileAccess]::Read)
+                    try { $st.CopyTo($fs) } finally { $st.Dispose() }
+                    $k++; $nid = "rIdFont$k"
+                    [void]$t['fonts'].Add(@{ uri = $fu.OriginalString; ct = $fp.ContentType; bytes = $fs.ToArray(); id = $nid; type = $fr.RelationshipType })
+                    $at.Value = $nid
+                } catch { [void]$at.OwnerElement.ParentNode.RemoveChild($at.OwnerElement) }
+            }
+            if ($t['fonts'].Count) { $t['fontLst'] = $efl.OuterXml }
+        }
         # every part the masters lead to (layouts, themes, pictures), but no slide of the template
         while ($queue.Count) {
             $u = $queue.Dequeue()
@@ -327,8 +421,9 @@ function Read-Template([string]$File) {
             $t['titleSz'] = Get-TplSize $mx '/p:sldMaster/p:txStyles/p:titleStyle/a:lvl1pPr/a:defRPr'
             $ls = Get-TplLnSpc $mx '/p:sldMaster/p:txStyles/p:bodyStyle/a:lvl1pPr'
             if ($ls -gt 0) { $t['lnSpc'] = $ls }
+            $t['lnPts'] = Get-TplLnPts $mx '/p:sldMaster/p:txStyles/p:bodyStyle/a:lvl1pPr'
             $hf = $mx.SelectSingleNode('/p:sldMaster/p:hf', $mns)
-            $t['dark'] = Test-TplDark $mx
+            $t['dark'] = Test-TplDark $mx $mp $tp
             # a font written straight into the master's body style wins over the theme font
             $dl = $mx.SelectSingleNode('/p:sldMaster/p:txStyles/p:bodyStyle/a:lvl1pPr/a:defRPr/a:latin', $mns)
             $de = $mx.SelectSingleNode('/p:sldMaster/p:txStyles/p:bodyStyle/a:lvl1pPr/a:defRPr/a:ea', $mns)
@@ -363,7 +458,8 @@ function Read-Template([string]$File) {
             if ($ltype -eq 'title') { $ctr = Get-TplSize $lx "//p:sp[p:nvSpPr/p:nvPr/p:ph[@type='ctrTitle']]/p:txBody/a:lstStyle/a:lvl1pPr/a:defRPr" }
             $lhf = $lx.SelectSingleNode('/p:sldLayout/p:hf', $lns)
             $lls = Get-TplLnSpc $lx "//p:sp[p:nvSpPr/p:nvPr/p:ph[not(@type) or @type='body' or @type='obj']]/p:txBody/a:lstStyle/a:lvl1pPr"
-            [void]$t['layouts'].Add(@{ uri = $k; type = $ltype; name = $lname; phs = $phs; ctrSz = $ctr; master = $masterUri; hf = $lhf; lnSpc = $lls; dark = (Test-TplDark $lx) })
+            $llp = Get-TplLnPts $lx "//p:sp[p:nvSpPr/p:nvPr/p:ph[not(@type) or @type='body' or @type='obj']]/p:txBody/a:lstStyle/a:lvl1pPr"
+            [void]$t['layouts'].Add(@{ uri = $k; type = $ltype; name = $lname; phs = $phs; ctrSz = $ctr; master = $masterUri; hf = $lhf; lnSpc = $lls; lnPts = $llp; dark = (Test-TplDark $lx (New-Object Uri($k, [UriKind]::Relative)) $tp) })
         }
         # footers: shown when the template switches them on (hf) or its example slides carry them
         foreach ($ft in @('dt', 'ftr', 'sldNum')) {
@@ -387,77 +483,136 @@ function Get-TplLayoutInfo($L) {
     $foots = @($L['phs'] | Where-Object { (Get-TplRole $_['type']) -eq 'foot' })
     return @{ title = $(if ($titles.Count) { $titles[0] } else { $null }); contents = $conts; cols = $cols; subs = $subs; foots = $foots; main = $(if ($conts.Count) { $conts[0] } else { $null }) }
 }
+function Get-KoWord([int[]]$Codes) { return -join ($Codes | ForEach-Object { [char]$_ }) }
+# words in layout names that say what a layout is for (Korean written as char codes: this file is ASCII)
+$script:TplWords = @{
+    cover   = '(?i)cover|title slide|^title$|' + (Get-KoWord @(0xD45C, 0xC9C0)) + '|' + (Get-KoWord @(0xD0C0, 0xC774, 0xD2C0))
+    section = '(?i)section|divider|chapter|' + (Get-KoWord @(0xAC04, 0xC9C0)) + '|' + (Get-KoWord @(0xAD6C, 0xBD84)) + '|' + (Get-KoWord @(0xC139, 0xC158)) + '|' + (Get-KoWord @(0xCC55, 0xD130))
+    closing = '(?i)closing|thank|the end|^end$|q\s*&\s*a|contact|' + (Get-KoWord @(0xB9FA, 0xC74C)) + '|' + (Get-KoWord @(0xAC10, 0xC0AC)) + '|' + (Get-KoWord @(0xB9C8, 0xBB34, 0xB9AC)) + '|' + (Get-KoWord @(0xB05D))
+    toc     = '(?i)agenda|contents|table of contents|' + (Get-KoWord @(0xBAA9, 0xCC28))
+}
+function Test-TplSideBySide($A, $B) {
+    # two body boxes next to each other (left and right), not one above the other
+    if ($null -eq $A -or $null -eq $B -or $null -eq $A['box'] -or $null -eq $B['box']) { return $false }
+    $a = $A['box']; $b = $B['box']
+    $l = $(if ($a['x'] -le $b['x']) { $a } else { $b }); $r = $(if ($a['x'] -le $b['x']) { $b } else { $a })
+    if ($r['x'] -lt $l['x'] + 0.8 * $l['w']) { return $false }
+    $ov = [Math]::Min($a['y'] + $a['h'], $b['y'] + $b['h']) - [Math]::Max($a['y'], $b['y'])
+    return ($ov -ge 0.5 * [Math]::Min($a['h'], $b['h']))
+}
 function Set-TplPicks($T) {
-    # the template layout for each of the tool's six slide kinds, chosen once. Layouts are told
-    # apart by their type when the template keeps it, and by their placeholders when it does not
-    # (templates made with "Insert Layout" call every layout 'cust').
-    # the layouts of the company master; a template that spreads its layouts over several masters
-    # (LibreOffice writes one master per layout) uses them all
+    # the template layout for each of the tool's six slide kinds, chosen once by scoring every
+    # layout: its type when the template keeps it, the words in its name, and the shape of its
+    # placeholders (templates made with "Insert Layout" call every layout 'cust', in any order)
     $info = @{}; foreach ($x in $T['layouts']) { $info[$x['uri']] = Get-TplLayoutInfo $x }
+    $hasContent = { param($x) $i = $info[$x['uri']]; return ($null -ne $i['title'] -and $null -ne $i['main']) }
     $L = @($T['layouts'] | Where-Object { $_['master'] -eq $T['master'] })
-    if (-not @($L | Where-Object { $null -ne $info[$_['uri']]['title'] -and $null -ne $info[$_['uri']]['main'] }).Count) { $L = @($T['layouts']) }
-    $byType = { param([string[]]$Types) foreach ($ty in $Types) { foreach ($x in $L) { if ($x['type'] -eq $ty) { return $x } } }; return $null }
-    # content: a title and the largest body area; a layout typed obj/tx wins when its body is not much smaller
+    if (-not @($L | Where-Object { & $hasContent $_ }).Count) { $L = @($T['layouts']) }
+    # other masters the template's slides use (a cover master beside a body master), then the rest
+    $others = @($T['layouts'] | Where-Object { $_['master'] -ne $T['master'] -and $T['used'].ContainsKey($_['master']) })
+    $W = $script:TplWords
+    $SlideH = [double]$T['sh']
+    $isVert = { param($x) return ($x['type'] -like 'vert*' -or @($x['phs'] | Where-Object { $_['attr'] -match 'orient="vert"' }).Count -gt 0) }
+    $isTwo = { param($x, [double]$Min) $i = $info[$x['uri']]; return ($i['cols'].Count -ge 2 -and (Test-TplSideBySide $i['cols'][0] $i['cols'][1]) -and (Get-TplArea $i['cols'][0]) -ge $Min -and (Get-TplArea $i['cols'][1]) -ge $Min) }
+    $titleMid = { param($x) $tt = $info[$x['uri']]['title']; if ($null -eq $tt -or $null -eq $tt['box']) { return $false }; $b = $tt['box']; return (($b['y'] + $b['h'] / 2) -gt 0.3 * $SlideH) }
+    $best = {
+        param($Cands, [scriptblock]$Score)
+        $pick = $null; $top = 0.0
+        foreach ($x in $Cands) { $s = [double](& $Score $x); if ($s -gt $top) { $top = $s; $pick = $x } }
+        return $pick
+    }
+
+    # content: a title and the largest body; a layout typed obj/tx or named for body text wins when
+    # its body is not much smaller. Vertical-text layouts never hold the tool's text.
     $content = $null; $bestA = 0.0
-    foreach ($x in $L) { $i = $info[$x['uri']]; if ($null -eq $i['title'] -or $null -eq $i['main']) { continue }; $a = Get-TplArea $i['main']; if ($null -eq $content -or $a -gt $bestA) { $bestA = $a; $content = $x } }
-    $typed = & $byType @('obj', 'tx')
-    if ($null -ne $typed -and $null -ne $info[$typed['uri']]['title'] -and $null -ne $info[$typed['uri']]['main'] -and (Get-TplArea $info[$typed['uri']]['main']) -ge 0.6 * $bestA) { $content = $typed }
+    foreach ($x in $L) { if (-not (& $hasContent $x) -or (& $isVert $x)) { continue }; $a = Get-TplArea $info[$x['uri']]['main']; if ($null -eq $content -or $a -gt $bestA) { $bestA = $a; $content = $x } }
+    foreach ($x in $L) {
+        if (-not (& $hasContent $x) -or (& $isVert $x) -or $x['name'] -match $W['cover'] -or $x['name'] -match $W['closing']) { continue }
+        if ($x['type'] -in @('obj', 'tx') -and (Get-TplArea $info[$x['uri']]['main']) -ge 0.6 * $bestA) { $content = $x; break }
+    }
     $T['pick'][3] = $content
     if ($null -eq $content) { return }
     $cTitle = $info[$content['uri']]['title']
     $cTop = $(if ($null -ne $cTitle -and $null -ne $cTitle['box']) { [double]$cTitle['box']['y'] } else { 0.0 })
-    $titleOnlyOf = { param($x) $i = $info[$x['uri']]; return ($null -ne $i['title'] -and $i['contents'].Count -eq 0 -and $i['subs'].Count -eq 0) }
-    $titleMid = { param($x) $b = $info[$x['uri']]['title']['box']; return ($null -ne $b -and ($b['y'] + $b['h'] / 2) -gt 0.3 * $T['sh']) }
+
     # cover
-    $cover = & $byType @('title')
-    if ($null -eq $cover) { foreach ($x in $L) { if (@($x['phs'] | Where-Object { $_['type'] -eq 'ctrTitle' }).Count) { $cover = $x; break } } }
-    if ($null -eq $cover) {
-        foreach ($x in $L) {
-            $i = $info[$x['uri']]
-            if ($x['uri'] -eq $content['uri'] -or $null -eq $i['title']) { continue }
-            $big = [Math]::Max((Get-TplArea $i['main']), $(if ($i['subs'].Count) { Get-TplArea $i['subs'][0] } else { 0.0 }))
-            if (($i['subs'].Count -gt 0 -or $i['contents'].Count -gt 0) -and $big -lt 0.5 * $bestA) { $cover = $x; break }
-        }
+    $coverScore = {
+        param($x)
+        $i = $info[$x['uri']]
+        if ($x['uri'] -eq $content['uri'] -or $null -eq $i['title'] -or (& $isVert $x)) { return 0 }
+        $s = 1.0
+        if ($x['type'] -eq 'title') { $s += 20 }
+        if (@($x['phs'] | Where-Object { $_['type'] -eq 'ctrTitle' }).Count) { $s += 8 }
+        if ($x['name'] -match $W['cover']) { $s += 12 }
+        if ($x['name'] -match $W['section']) { $s -= 6 }
+        if ($x['name'] -match $W['closing'] -or $x['name'] -match $W['toc']) { $s -= 15 }
+        if ($x['type'] -in @('secHead', 'titleOnly', 'blank', 'obj', 'tx', 'twoObj', 'twoTxTwoObj', 'objTx', 'picTx')) { $s -= 6 }
+        if ($i['subs'].Count) { $s += 4 }
+        if (& $isTwo $x 0.0) { $s -= 12 }
+        if ($i['contents'].Count + $i['subs'].Count -eq 0) { $s -= 2 }
+        if ((Get-TplArea $i['main']) -ge 0.5 * $bestA) { $s -= 3 }
+        if (& $titleMid $x) { $s += 1 }
+        return $s
     }
-    if ($null -eq $cover) { $cover = & $byType @('secHead') }
+    $cover = & $best $L $coverScore
+    if ($null -eq $cover -or (& $coverScore $cover) -lt 4) { $o = & $best $others $coverScore; if ($null -ne $o -and (& $coverScore $o) -ge 4) { $cover = $o } }
     if ($null -eq $cover) { $cover = $content }
     $T['pick'][1] = $cover
-    # section divider: secHead, else another layout with its title down the slide and no large
-    # body (a divider often has a small number or subtitle box), else the cover
-    $sec = & $byType @('secHead')
-    if ($null -eq $sec) {
-        foreach ($x in $L) {
-            $i = $info[$x['uri']]
-            if ($x['uri'] -in @($cover['uri'], $content['uri']) -or $null -eq $i['title'] -or -not (& $titleMid $x)) { continue }
-            if ((Get-TplArea $i['main']) -lt 0.5 * $bestA) { $sec = $x; break }
-        }
+    # section divider
+    $secScore = {
+        param($x)
+        $i = $info[$x['uri']]
+        if ($x['uri'] -in @($content['uri'], $cover['uri']) -or $null -eq $i['title'] -or (& $isVert $x)) { return 0 }
+        $s = 0.5
+        if ($x['type'] -eq 'secHead') { $s += 20 }
+        if ($x['name'] -match $W['section']) { $s += 12 }
+        if ($x['name'] -match $W['cover']) { $s -= 6 }
+        if ($x['name'] -match $W['closing'] -or $x['name'] -match $W['toc']) { $s -= 15 }
+        if ($x['type'] -in @('title', 'titleOnly', 'blank', 'obj', 'tx', 'twoObj', 'twoTxTwoObj', 'objTx', 'picTx')) { $s -= 6 }
+        if (& $isTwo $x 0.0) { $s -= 12 }
+        if ((Get-TplArea $i['main']) -ge 0.5 * $bestA) { $s -= 4 }
+        if (& $titleMid $x) { $s += 2 }
+        return $s
     }
+    $sec = & $best $L $secScore
+    if ($null -eq $sec -or (& $secScore $sec) -lt 2) { $o = & $best $others $secScore; if ($null -ne $o -and (& $secScore $o) -ge 2) { $sec = $o } elseif ($null -ne $sec -and (& $secScore $sec) -lt 2) { $sec = $null } }
     if ($null -eq $sec) { $sec = $cover }
     $T['pick'][2] = $sec
-    # two columns: two body placeholders side by side, each at least a quarter of the content body
+    # two columns: two bodies side by side, each at least a quarter of the content body, starting
+    # where the content body starts (column heading boxes above them would sit under the tool's text)
     $two = $null
+    $cMain = $info[$content['uri']]['main']
+    $cTopBody = $(if ($null -ne $cMain -and $null -ne $cMain['box']) { [double]$cMain['box']['y'] } else { 0.0 })
     $cands = New-Object System.Collections.ArrayList
-    $tt = & $byType @('twoObj', 'twoTxTwoObj'); if ($null -ne $tt) { [void]$cands.Add($tt) }
-    foreach ($x in $L) { [void]$cands.Add($x) }
+    foreach ($x in $L) { if ($x['type'] -in @('twoObj', 'twoTxTwoObj')) { [void]$cands.Add($x) } }
+    foreach ($x in $L) { if ($x['type'] -notin @('twoObj', 'twoTxTwoObj')) { [void]$cands.Add($x) } }
     foreach ($x in $cands) {
         $i = $info[$x['uri']]
-        if ($null -eq $i['title'] -or $i['cols'].Count -lt 2) { continue }
-        if ((Get-TplArea $i['cols'][0]) -ge 0.25 * $bestA -and (Get-TplArea $i['cols'][1]) -ge 0.25 * $bestA) { $two = $x; break }
+        if ($null -eq $i['title'] -or (& $isVert $x) -or -not (& $isTwo $x (0.25 * $bestA))) { continue }
+        $ct = [Math]::Min([double]$i['cols'][0]['box']['y'], [double]$i['cols'][1]['box']['y'])
+        if ([Math]::Abs($ct - $cTopBody) -gt 15) { continue }
+        $two = $x; break
     }
     $T['hasTwo'] = ($null -ne $two)
     $T['pick'][4] = $(if ($null -ne $two) { $two } else { $content })
-    # title only: its title must sit where the content layout's title sits (a divider would not)
-    $to = & $byType @('titleOnly')
-    if ($null -eq $to) {
-        foreach ($x in $L) {
-            if ($x['uri'] -in @($cover['uri'], $sec['uri']) -or -not (& $titleOnlyOf $x)) { continue }
-            $b = $info[$x['uri']]['title']['box']
-            if ($null -ne $b -and [Math]::Abs([double]$b['y'] - $cTop) -le 30) { $to = $x; break }
-        }
+    # title only: no body, not vertical, title where the content layout's title is
+    $toScore = {
+        param($x)
+        $i = $info[$x['uri']]
+        if ($x['uri'] -in @($cover['uri'], $sec['uri']) -or $null -eq $i['title'] -or (& $isVert $x)) { return 0 }
+        if ($i['contents'].Count -or $i['subs'].Count -or @($x['phs'] | Where-Object { $_['type'] -in @('body', 'obj') }).Count) { return 0 }
+        $s = 1.0
+        if ($x['type'] -eq 'titleOnly') { $s += 20 }
+        if ($x['name'] -match $W['closing'] -or $x['name'] -match $W['section'] -or $x['name'] -match $W['cover']) { $s -= 10 }
+        $b = $i['title']['box']
+        if ($null -ne $b -and [Math]::Abs([double]$b['y'] - $cTop) -le 30) { $s += 5 } elseif ($x['type'] -ne 'titleOnly') { return 0 }
+        return $s
     }
+    $to = & $best $L $toScore
     $T['pick'][5] = $(if ($null -ne $to) { $to } else { $content })
-    $bl = & $byType @('blank')
-    if ($null -eq $bl) { foreach ($x in $L) { $i = $info[$x['uri']]; if ($null -eq $i['title'] -and $i['contents'].Count -eq 0 -and $i['subs'].Count -eq 0) { $bl = $x; break } } }
+    $bl = $null
+    foreach ($x in $L) { if ($x['type'] -eq 'blank') { $bl = $x; break } }
+    if ($null -eq $bl) { foreach ($x in $L) { $i = $info[$x['uri']]; if ($null -eq $i['title'] -and $i['contents'].Count -eq 0 -and $i['subs'].Count -eq 0 -and -not (& $isVert $x) -and $x['name'] -notmatch $W['closing']) { $bl = $x; break } } }
     $T['pick'][6] = $(if ($null -ne $bl) { $bl } else { $T['pick'][5] })
 }
 function Select-TplLayout($T, [int]$Kind) {
@@ -481,19 +636,26 @@ function Test-FontInstalled([string]$Name) {
 function Get-TplFooterXml([int]$Kind) {
     # the template's footer placeholders (date, footer text such as a classification, slide number)
     # on a slide: PowerPoint draws a layout footer only when the slide has the same placeholder
-    if ($null -eq $script:Tpl -or $script:Tpl['foot'].Count -eq 0) { return '' }
+    if ($null -eq $script:Tpl) { return '' }
     $L = Select-TplLayout $script:Tpl $Kind
     if ($null -eq $L) { return '' }
+    if ($script:Tpl['foot'].Count -eq 0 -and $null -eq $L['hf']) { return '' }
     $xml = ''
     foreach ($ph in (Get-TplLayoutInfo $L)['foots']) {
         $ft = [string]$ph['type']
-        if (-not $script:Tpl['foot'].ContainsKey($ft)) { continue }
+        # on when the template switches it on, or this layout does (a layout <p:hf/> shows all three)
+        if (-not $script:Tpl['foot'].ContainsKey($ft) -and ($null -eq $L['hf'] -or $L['hf'].GetAttribute($ft) -eq '0')) { continue }
         $lhf = $L['hf']
         if ($null -ne $lhf -and $lhf.GetAttribute($ft) -eq '0') { continue }
-        $text = $(if ($script:Tpl['foot'][$ft]) { [string]$script:Tpl['foot'][$ft] } else { [string]$ph['text'] })
+        $text = $(if ($script:Tpl['foot'].ContainsKey($ft) -and $script:Tpl['foot'][$ft]) { [string]$script:Tpl['foot'][$ft] } else { [string]$ph['text'] })
         $guid = '{' + [Guid]::NewGuid().ToString().ToUpperInvariant() + '}'
         if ($ft -eq 'sldNum') { $run = "<a:fld id=`"$guid`" type=`"slidenum`"><a:rPr lang=`"en-US`"/><a:t>$($script:PageNo)</a:t></a:fld>" }
-        elseif ($ft -eq 'dt' -and $ph['fld']) { $run = "<a:fld id=`"$guid`" type=`"$(X $ph['fld'])`"><a:rPr lang=`"en-US`"/><a:t>$(X $text)</a:t></a:fld>" }
+        elseif ($ft -eq 'dt') {
+            # a date typed as plain text on the template's example slide would be months old in every
+            # deck; the date is a field that shows today's date
+            $fty = $(if ($ph['fld']) { [string]$ph['fld'] } else { 'datetime1' })
+            $run = "<a:fld id=`"$guid`" type=`"$(X $fty)`"><a:rPr lang=`"en-US`"/><a:t>$((Get-Date).ToString('yyyy-MM-dd'))</a:t></a:fld>"
+        }
         elseif ($text) { $run = "<a:r><a:rPr lang=`"ko-KR`" altLang=`"en-US`"/><a:t>$(X $text)</a:t></a:r>" }
         else { continue }
         $id = Next-Id
@@ -509,6 +671,7 @@ function Show-Templates {
     foreach ($f in $files) {
         $n++
         $line = "template $($n): $($f.BaseName)  file=$($f.FullName)"
+        if (Test-MadeByTool $f.FullName) { $line += '  (a deck made by this tool; used only when named in full)' }
         try {
             $t = Read-Template $f.FullName
             $kinds = @($t['layouts'] | ForEach-Object { $_['type'] } | Select-Object -Unique) -join ','
@@ -1276,6 +1439,7 @@ if ($null -ne $script:Tpl) {
     $tf = $(if ($script:Tpl['fontEa'] -and $script:Tpl['fontEa'] -notmatch '^\+') { $script:Tpl['fontEa'] } else { $script:Tpl['fontLatin'] })
     if ($tf -and $tf -notmatch '^\+') {
         if (Test-FontInstalled $tf) { $Font = $tf }
+        elseif ([string]$script:Tpl['fontLst'] -match ('typeface="' + [regex]::Escape($tf) + '"')) { Add-Warning 0 "the template font '$tf' is not installed on this PC, so the text was measured with Malgun Gothic. The template embeds the font and the deck keeps it, so PowerPoint shows it; text may fit a little differently there." }
         else { Add-Warning 0 "the template font '$tf' is not installed on this PC, so the text was measured with Malgun Gothic. It may fit differently where that font is installed." }
     }
 }
@@ -1406,6 +1570,7 @@ $SCALES = @(1.0, 0.9, 0.8, 0.7)
 $SPLIT = 0.8
 $MINSCALE = 0.7
 $script:LnMul = 1.0
+$script:LnPts = 0.0
 $script:MediaStem = 'image'
 $script:TitleW = $CW
 $script:TitleSizes = @(28, 24, 22)
@@ -1428,10 +1593,13 @@ if ($null -ne $script:Tpl) {
     $L3 = Select-TplLayout $script:Tpl 3
     $script:LnMul = $(if ([double]$L3['lnSpc'] -gt 0) { [double]$L3['lnSpc'] } else { [double]$script:Tpl['lnSpc'] })
     if ($script:LnMul -lt 0.8) { $script:LnMul = 0.8 }
+    $script:LnPts = $(if ([double]$L3['lnPts'] -gt 0) { [double]$L3['lnPts'] } elseif ($L3['lnSpc'] -gt 0) { 0.0 } else { [double]$script:Tpl['lnPts'] })
     $share = ($CW * ($BOTTOM - $TOP)) / ($SW * $SH)
     if ($CW -lt 200 -or ($BOTTOM - $TOP) -lt 120 -or $share -lt 0.3) {
         Add-Warning 0 ("the template's content area is only {0} x {1} pt ({2}% of the slide, layout '{3}'), so slides will be split often. Tell the user; the template may need a body placeholder that fills the slide." -f [Math]::Round($CW), [Math]::Round($BOTTOM - $TOP), [Math]::Round($share * 100), $L3['name'])
     }
+    $tb5 = $(if ($null -ne $tb) { [double]$tb['w'] } else { $SW - 2 * $MX })
+    if ($CW -lt 0.7 * $tb5) { Add-Warning 0 ("the template's body placeholder (layout '{0}') covers only {1} of the {2} pt the title spans, so tables, cards and diagrams use only that part. Tell the user; another template layout may suit wide content." -f $L3['name'], [Math]::Round($CW), [Math]::Round($tb5)) }
     if ($script:Tpl['dark'] -or $L3['dark']) {
         $dk = @($deck['slides'] | ForEach-Object { $_['blocks'] } | Where-Object { $_['t'] -in @('diagram', 'sequence', 'code') })
         if ($dk.Count) { Add-Warning 0 "the template has a dark background, and diagrams, sequence charts and code boxes are drawn in dark colors, so they may be hard to read. Tell the user, or use a light template for this deck." }
@@ -1645,7 +1813,8 @@ function Get-ParaHeight($p, [double]$W, $sz, [bool]$First) {
     $ind = $(if ($kind -in @('b', 'n')) { 20 + 24 * $lvl } else { 0 })
     $lines = Measure-Lines (Get-Plain ([string]$p['text'])) $size ($W - 14.4 - $ind) ($kind -eq 'h')
     $gap = $(if ($First) { 0 } elseif ($kind -in @('b', 'n') -and $lvl -gt 0) { 3 } else { 7 })
-    return $lines * (Get-LineHeight $size) * $script:LnMul + $gap
+    $lh = $(if ($script:LnPts -gt 0) { $script:LnPts } else { (Get-LineHeight $size) * $script:LnMul })
+    return $lines * $lh + $gap
 }
 function Measure-Text($rg, [double]$W, [double]$s) {
     $sz = Get-TextSizes $s; $h = 8.0; $first = $true
@@ -3539,7 +3708,12 @@ function Get-NoteParas($Lines) {
     return , $out
 }
 function Add-Page([int]$Layout, [string]$Body, $Slide, [string]$Title, [string]$Desc, [bool]$WithNotes) {
-    if ($null -ne $script:Tpl) { $Body += Get-TplFooterXml $Layout }
+    if ($null -ne $script:Tpl) {
+        # the title placeholder carries the layout title's own idx (templates number it 10, 100, ...)
+        $ta = Get-TplPhAttr $Layout 'title'
+        if ($ta -and $ta -ne 'type="title"') { $Body = $Body.Replace('<p:ph type="title"/>', "<p:ph $ta/>") }
+        $Body += Get-TplFooterXml $Layout
+    }
     $xml = $XMLHEAD + "<p:sld $NSDECL><p:cSld><p:spTree>$GRP$Body</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
     $notes = $(if ($WithNotes) { Get-NoteParas $Slide['notes'] } else { New-List })
     if ($notes.Count -gt 0) { $script:Stat.notes++ }
@@ -3555,7 +3729,7 @@ function Add-CoverPage($Slide, [string]$Kind) {
     Start-Page
     $sub = New-List
     foreach ($b in $Slide['blocks']) { if ($b['t'] -eq 'para') { [void]$sub.Add([string]$b['text']) } }
-    $subBox = $null
+    $subBox = $null; $phBul = $false
     if ($null -ne $script:Tpl) {
         # the template's own title or section layout: its placeholders, sizes and look
         $layout = $(if ($Kind -eq 'title') { 1 } else { 2 })
@@ -3564,7 +3738,14 @@ function Add-CoverPage($Slide, [string]$Kind) {
         $tw = $(if ($null -ne $li['title'] -and $null -ne $li['title']['box']) { [double]$li['title']['box']['w'] } else { $SW - 2 * $MX })
         $base = $(if ([double]$L['ctrSz'] -gt 0) { [double]$L['ctrSz'] } elseif ($script:Tpl['titleSz'] -gt 0) { [double]$script:Tpl['titleSz'] } else { 44.0 })
         $body = Get-TitleSpXml ([string]$Slide['title']) $tAttr $tw @([int][Math]::Round($base), [int][Math]::Round($base * 0.86), [int][Math]::Round($base * 0.76)) ([int]$Slide['line'])
-        $phAttr = $(if ($li['subs'].Count) { [string]$li['subs'][0]['attr'] } elseif ($li['contents'].Count) { [string]$li['contents'][0]['attr'] } else { '' })
+        # the subtitle goes in a subtitle or body box wide enough for a sentence; a small box (a
+        # section number box) would fold it into a few words a line under a bullet
+        $phAttr = ''; $phBul = $false
+        foreach ($cand in @(@($li['subs']) + @($li['contents']))) {
+            if ($null -eq $cand) { continue }
+            if ($null -ne $cand['box'] -and [double]$cand['box']['w'] -lt 0.4 * $tw) { continue }
+            $phAttr = [string]$cand['attr']; $phBul = ((Get-TplRole $cand['type']) -eq 'content'); break
+        }
         if (-not $phAttr) {
             $ty = $(if ($null -ne $li['title'] -and $null -ne $li['title']['box']) { $li['title']['box']['y'] + $li['title']['box']['h'] + 8 } else { $SH * 0.6 })
             $subBox = @{ x = $MX; y = $ty; w = $SW - 2 * $MX; h = [Math]::Max(30.0, [Math]::Min(110.0, $SH - $ty - 20)) }
@@ -3584,7 +3765,8 @@ function Add-CoverPage($Slide, [string]$Kind) {
     } elseif ($sub.Count -gt 0) {
         $id = Next-Id; $script:Stat.placeholders++
         $ps = ''
-        foreach ($t in $sub) { $ps += '<a:p>' + (Get-RunsXml $t 0) + '</a:p>' }
+        $ppr = $(if ($null -ne $script:Tpl -and $phBul) { '<a:pPr marL="0" indent="0"><a:buNone/></a:pPr>' } else { '' })
+        foreach ($t in $sub) { $ps += '<a:p>' + $ppr + (Get-RunsXml $t 0) + '</a:p>' }
         $body += "<p:sp><p:nvSpPr><p:cNvPr id=`"$id`" name=`"Subtitle $id`"/><p:cNvSpPr><a:spLocks noGrp=`"1`"/></p:cNvSpPr><p:nvPr><p:ph $phAttr/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>$ps</p:txBody></p:sp>"
     }
     Add-Page $layout $body $Slide ([string]$Slide['title']) '' $true
@@ -3834,9 +4016,9 @@ if ($null -ne $script:Tpl) {
 $sldIds = New-Object Text.StringBuilder
 for ($i = 0; $i -lt $pages.Count; $i++) { [void]$sldIds.Append("<p:sldId id=`"$(256 + $i)`" r:id=`"rId$($RID0 + $i)`"/>") }
 $notesRid = 'rId' + ($RID0 + $pages.Count)
-$presXml = $XMLHEAD + "<p:presentation $NSDECL saveSubsetFonts=`"1`"><p:sldMasterIdLst>$mIds</p:sldMasterIdLst>" +
+$presXml = $XMLHEAD + "<p:presentation $NSDECL saveSubsetFonts=`"1`"$(if ($null -ne $script:Tpl -and $script:Tpl['fonts'].Count) { ' embedTrueTypeFonts="1"' })><p:sldMasterIdLst>$mIds</p:sldMasterIdLst>" +
     $(if ($withNotes) { "<p:notesMasterIdLst><p:notesMasterId r:id=`"$notesRid`"/></p:notesMasterIdLst>" } else { '' }) +
-    "<p:sldIdLst>$($sldIds.ToString())</p:sldIdLst>$sldSzXml<p:notesSz cx=`"6858000`" cy=`"9144000`"/>$dtsXml</p:presentation>"
+    "<p:sldIdLst>$($sldIds.ToString())</p:sldIdLst>$sldSzXml<p:notesSz cx=`"6858000`" cy=`"9144000`"/>$(if ($null -ne $script:Tpl) { [string]$script:Tpl['fontLst'] })$dtsXml</p:presentation>"
 
 # ------------------------------------------------------------------------------------------
 # 11. package
@@ -3901,6 +4083,12 @@ try {
                     [void]$pres.CreateRelationship([System.IO.Packaging.PackUriHelper]::GetRelativeUri($presUri, $thu), $INTERNAL, "$REL/theme", "rId$($script:Tpl['masters'].Count + 1)")
                     break
                 }
+            }
+            foreach ($fo in $script:Tpl['fonts']) {
+                $fu = New-Uri ([string]$fo['uri'])
+                $fp = $pkg.CreatePart($fu, [string]$fo['ct'], [System.IO.Packaging.CompressionOption]::NotCompressed)
+                $fs = $fp.GetStream(); try { $fs.Write([byte[]]$fo['bytes'], 0, $fo['bytes'].Length) } finally { $fs.Dispose() }
+                [void]$pres.CreateRelationship([System.IO.Packaging.PackUriHelper]::GetRelativeUri($presUri, $fu), $INTERNAL, [string]$fo['type'], [string]$fo['id'])
             }
         }
         $notesMaster = $null
